@@ -42,7 +42,7 @@ _ocr_engine_lock = asyncio.Lock()
 
 # Model directory (gitignored — never committed to public repo)
 OCR_MODEL_DIR = Path(".models/openthai_ocr_text")
-OCR_REPO_ID = "iapp/OpenThai2.1-OCR-Text-20261118"
+OCR_REPO_ID = "iapp/OpenThai2.2-OCR-Text-20261127"
 
 # ---------------------------------------------------------------------------
 # SHA-256 LRU Cache (max 256 entries) — คืนค่าจากแคชทันทีเมื่อภาพซ้ำ
@@ -162,11 +162,11 @@ def _is_video_extension(filename: Optional[str]) -> bool:
 
 
 async def _get_ocr_engine():
-    """Lazy-initialize and return a singleton LineOCR engine from OpenThai 2.1.
+    """Lazy-initialize and return a singleton LineEngine from OpenThai 2.2 OCR Text.
 
     Downloads model files from Hugging Face on first use, adds the model
-    directory to sys.path, imports LineOCR from runtime.line_engine, and
-    creates a single reused instance (threads=1).
+    directory to sys.path, imports LineEngine from runtime.line_engine, and
+    creates a single reused instance (workers=2, threads=1).
     """
     global _ocr_engine
     if _ocr_engine is not None:
@@ -178,48 +178,82 @@ async def _get_ocr_engine():
             return _ocr_engine
 
         logger.info(
-            "Downloading OpenThai 2.1 OCR Text model (%s) — this may take a few seconds on first use.",
+            "Downloading OpenThai 2.2 OCR Text model (%s) — this may take a few seconds on first use.",
             OCR_REPO_ID,
         )
         # snapshot_download is blocking; run it in a thread
-        model_path = await asyncio.to_thread(
-            lambda: __import__("huggingface_hub").snapshot_download(
-                repo_id=OCR_REPO_ID,
-                local_dir=str(OCR_MODEL_DIR),
+        try:
+            model_path = await asyncio.to_thread(
+                lambda: __import__("huggingface_hub").snapshot_download(
+                    repo_id=OCR_REPO_ID,
+                    local_dir=str(OCR_MODEL_DIR),
+                )
             )
-        )
+        except Exception as e:
+            logger.exception("Failed to download OpenThai OCR model repo_id=%s: %s", OCR_REPO_ID, e)
+            raise
 
         # Add model dir to sys.path so 'runtime.line_engine' can be imported
         model_dir_str = str(OCR_MODEL_DIR)
         if model_dir_str not in sys.path:
             sys.path.insert(0, model_dir_str)
 
-        # Import LineOCR and create instance (blocking, run in a thread)
+        # Import LineEngine and create instance (blocking, run in a thread)
         def _load_engine() -> object:
-            from runtime.line_engine import LineOCR
+            from runtime.line_engine import LineEngine
 
-            return LineOCR(model_dir_str, threads=1)
+            return LineEngine(model_dir_str, workers=2, threads=1)
 
-        engine = await asyncio.to_thread(_load_engine)
+        try:
+            engine = await asyncio.to_thread(_load_engine)
+        except Exception as e:
+            logger.exception(
+                "Failed to initialize OpenThai LineEngine from %s: %s", model_dir_str, e
+            )
+            raise
         _ocr_engine = engine
-        logger.info("OpenThai 2.1 LineOCR engine loaded successfully.")
+        logger.info("OpenThai 2.2 LineEngine loaded successfully.")
         return _ocr_engine
 
 
 def _ocr_image_sync(pil_image: Image.Image) -> List[Tuple[str, float]]:
-    """Run OpenThai 2.1 LineOCR on a PIL Image (blocking, intended for asyncio.to_thread).
+    """Run OpenThai 2.2 LineEngine on a PIL Image via engine.transcribe (blocking-compatible wrapper for asyncio.to_thread).
 
-    Calls engine.read(pil_image) and extracts text from result["text"].
+    Converts the PIL Image to PNG bytes, then calls engine.transcribe(png_bytes)
+    (an async method) inside a new event loop on this thread.
     Returns a list of (text, confidence) tuples with confidence > OCR_CONFIDENCE_THRESHOLD.
-    LineOCR.read() returns text without per-token confidence, so a default
-    confidence of 1.0 is assigned to passing detections.
+    LineEngine.transcribe() returns text with per-line confidence.
     """
     try:
         engine = _ocr_engine
         if engine is None:
-            logger.warning("OpenThai 2.1 LineOCR engine not loaded; cannot OCR.")
+            logger.warning("OpenThai 2.2 LineEngine not loaded; cannot OCR.")
             return []
-        result = engine.read(pil_image)
+        # Convert PIL Image to PNG bytes for engine.transcribe
+        buf = io.BytesIO()
+        pil_image.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        # engine.transcribe is async; run it safely in this thread.
+        # In production this runs inside asyncio.to_thread (a fresh thread with
+        # no running event loop), so run_until_complete works directly.
+        # If called from within an async context (loop already running), dispatch
+        # to a worker thread to avoid blocking the caller's loop.
+        import asyncio as _asyncio
+        import concurrent.futures as _cf
+
+        try:
+            loop = _asyncio.get_event_loop()
+            if loop.is_running():
+                with _cf.ThreadPoolExecutor() as ex:
+                    future = ex.submit(_asyncio.run, engine.transcribe(png_bytes))
+                    result = future.result()
+            else:
+                result = loop.run_until_complete(engine.transcribe(png_bytes))
+        except RuntimeError:
+            loop = _asyncio.new_event_loop()
+            _asyncio.set_event_loop(loop)
+            result = loop.run_until_complete(engine.transcribe(png_bytes))
+            loop.close()
         # result is expected to be a dict with key "text"
         if isinstance(result, dict):
             text = result.get("text", "")
@@ -230,16 +264,16 @@ def _ocr_image_sync(pil_image: Image.Image) -> List[Tuple[str, float]]:
 
         texts: List[Tuple[str, float]] = []
         if text and text.strip():
-            # LineOCR returns text; assign default confidence 1.0 (passes threshold)
+            # LineEngine returns text; assign default confidence 1.0 (passes threshold)
             texts.append((text.strip(), 1.0))
         return texts
     except Exception as exc:
-        logger.warning("OpenThai 2.1 LineOCR read failed: %s", exc)
+        logger.exception("OpenThai 2.2 LineEngine read failed: %s", exc)
         return []
 
 
 async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
-    """OCR ภายใน: ย่อภาพถ้าจำเป็นแล้วรัน LineOCR (ไม่มี cache / rate-limit / semaphore)
+    """OCR ภายใน: ย่อภาพถ้าจำเป็นแล้วรัน LineEngine (ไม่มี cache / rate-limit / semaphore)
 
     ใช้สำหรับเรียกซ้ำภายใน ocr_media_bytes (เฟรมของ GIF) โดยที่
     cache/rate-limit/semaphore ถูกจัดการในระดับบนแล้ว
@@ -258,14 +292,14 @@ async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
 
 
 async def ocr_image_bytes(image_bytes: bytes, user_id: Optional[int] = None) -> str:
-    """Extract text from image bytes using OpenThai 2.1 LineOCR (non-blocking via asyncio.to_thread).
+    """Extract text from image bytes using OpenThai 2.2 LineEngine (non-blocking via asyncio.to_thread).
 
     Pipeline (production hardening):
       1. SHA-256 cache lookup → คืนค่าจากแคชทันทีถ้าภาพซ้ำ (ไม่เช็ค rate limit, ไม่ใช้ semaphore)
       2. Per-user sliding window rate limit → ข้ามถ้าเกินโควตา
       3. Global concurrency semaphore with queue timeout → ข้ามถ้ารอคิวเกินเวลา
       4. Downscale ภาพถ้าจำเป็น (4K → 1280px max)
-      5. รัน LineOCR (OpenThai 2.1)
+      5. รัน LineEngine (OpenThai 2.2)
       6. เก็บผลลัพธ์ในแคช
       7. คืนข้อความ OCR ที่รวมแล้ว
 
@@ -455,6 +489,33 @@ async def ocr_media_bytes(
         return combined
     finally:
         _ocr_semaphore.release()
+
+
+# Module-level docstring note about OCR engine
+__all__ = [
+    "OCR_MAX_CONCURRENCY",
+    "OCR_MAX_DIMENSION",
+    "OCR_QUEUE_TIMEOUT",
+    "OCR_USER_RATE_LIMIT",
+    "OCR_USER_RATE_WINDOW",
+    "OCR_CONFIDENCE_THRESHOLD",
+    "OCR_MODEL_DIR",
+    "OCR_REPO_ID",
+    "_ocr_engine",
+    "_ocr_cache",
+    "_ocr_cache_get",
+    "_ocr_cache_put",
+    "_check_user_rate_limit",
+    "_downscale_image_if_needed",
+    "_load_image_from_bytes",
+    "_extract_frames_from_gif",
+    "_ocr_image_sync",
+    "_ocr_image_bytes_internal",
+    "ocr_image_bytes",
+    "ocr_media_bytes",
+    "extract_media_from_message",
+    "download_image_bytes",
+]
 
 
 async def extract_media_from_message(
