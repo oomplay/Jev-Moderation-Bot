@@ -1,12 +1,13 @@
-"""Unit tests for media_utils.py - Local OCR (OpenThai 2.1 LineOCR) processing."""
+"""Unit tests for media_utils.py - Local OCR (OpenThai 2.2 LineEngine) processing."""
 
 from __future__ import annotations
 
+import asyncio
 import io
 from unittest.mock import patch, MagicMock
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 import media_utils
 from media_utils import (
@@ -39,14 +40,6 @@ def make_static_image_bytes(
     return buf.getvalue()
 
 
-@pytest.fixture(autouse=True)
-def clear_ocr_state():
-    """ล้าง OCR cache, rate limiter state, และ LineOCR engine singleton ก่อนทุกเทสต์ ป้องกันเทสต์รบกวนกัน"""
-    _ocr_cache.clear()
-    _user_rate_limits.clear()
-    media_utils._ocr_engine = None
-
-
 def make_animated_gif_bytes(frame_count: int = 5, width: int = 400, height: int = 300) -> bytes:
     frames = []
     for i in range(frame_count):
@@ -58,34 +51,59 @@ def make_animated_gif_bytes(frame_count: int = 5, width: int = 400, height: int 
     return buf.getvalue()
 
 
+@pytest.fixture(autouse=True)
+def clear_ocr_state():
+    """ล้าง OCR cache, rate limiter state, และ LineEngine singleton ก่อนทุกเทสต์"""
+    _ocr_cache.clear()
+    _user_rate_limits.clear()
+    media_utils._ocr_engine = None
+
+
+# Mock engine สำหรับทดสอบโดยไม่ต้องโหลดโมเดลจริงจาก Hugging Face
+class _MockLineEngine:
+    def __init__(self, text: str = "", confidence: float = 0.95):
+        self._text = text
+        self._confidence = confidence
+
+    async def transcribe(self, png_bytes: bytes) -> dict:
+        return {"text": self._text, "confidence": self._confidence, "lines": []}
+
+
 # ---------------------------------------------------------------------------
 # OCR tests
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 async def test_ocr_image_bytes_detects_text():
-    with patch("media_utils._ocr_image_sync", return_value=[("คำด่าภาษาไทย", 0.95), ("bad word", 0.88)]):
-        result = await ocr_image_bytes(make_static_image_bytes())
+    """ocr_image_bytes คืนข้อความ OCR จาก mock engine"""
+    image_bytes = make_static_image_bytes()
+    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำด่าภาษาไทย\nbad word")):
+        result = await ocr_image_bytes(image_bytes)
         assert "คำด่าภาษาไทย" in result
         assert "bad word" in result
 
 
 @pytest.mark.asyncio
 async def test_ocr_image_bytes_empty_result():
-    with patch("media_utils._ocr_image_sync", return_value=[]):
-        result = await ocr_image_bytes(make_static_image_bytes())
+    """ocr_image_bytes คืนสตริงว่างเมื่อ engine ไม่เจอข้อความ"""
+    image_bytes = make_static_image_bytes()
+    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="")):
+        result = await ocr_image_bytes(image_bytes)
         assert result == ""
 
 
 @pytest.mark.asyncio
 async def test_ocr_media_bytes_gif():
-    with patch("media_utils._ocr_image_sync", return_value=[("ทดสอบ", 0.9)]):
-        result = await ocr_media_bytes(make_animated_gif_bytes(), filename="test.gif")
+    """ocr_media_bytes รองรับ GIF และรวมข้อความจากทุกเฟรม"""
+    gif_bytes = make_animated_gif_bytes()
+    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="ทดสอบ")):
+        result = await ocr_media_bytes(gif_bytes, filename="test.gif")
         assert "ทดสอบ" in result
 
 
 @pytest.mark.asyncio
 async def test_ocr_media_bytes_size_limit():
+    """ภาพใหญ่เกิน max_size จะถูกข้าม"""
     large_img = make_static_image_bytes(width=3000, height=3000)
     result = await ocr_media_bytes(large_img, filename="test.png", max_size=100)
     assert result == ""
@@ -130,7 +148,7 @@ async def test_extract_media_from_message_attachments_ocr():
     mock_message.embeds = []
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
-         patch("media_utils._ocr_image_sync", return_value=[("คำด่าภาษาไทย", 0.95), ("bad word", 0.88)]):
+         patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำด่าภาษาไทย\nbad word")):
         result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(result) == 1
@@ -156,7 +174,7 @@ async def test_extract_media_from_message_stickers_ocr():
     mock_message.embeds = []
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
-         patch("media_utils._ocr_image_sync", return_value=[("คำด่าภาษาไทย", 0.95)]):
+         patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำด่าภาษาไทย")):
         result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(result) == 1
@@ -171,7 +189,7 @@ async def test_extract_media_from_message_embeds_ocr():
     mock_message.embeds = [make_mock_embed("https://example.com/embed_image.jpg")]
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
-         patch("media_utils._ocr_image_sync", return_value=[("คำด่าภาษาไทย", 0.95)]):
+         patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำด่าภาษาไทย")):
         result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(result) == 1
@@ -186,7 +204,7 @@ async def test_extract_media_from_message_max_images_limit():
     mock_message.embeds = []
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
-         patch("media_utils._ocr_image_sync", return_value=[("ข้อความทดสอบ", 0.9)]):
+         patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="ข้อความทดสอบ")):
         result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(result) == 2
@@ -229,17 +247,17 @@ def test_downscale_image_if_needed_small_not_changed():
 
 @pytest.mark.asyncio
 async def test_ocr_cache_hit_skips_ocr():
-    """ภาพเดียวกันส่งซ้ำ → คืนค่าจากแคช ไม่เรียก LineOCR ซ้ำ"""
+    """ภาพเดียวกันส่งซ้ำ → คืนค่าจากแคช ไม่เรียก OCR ซ้ำ"""
     image_bytes = make_static_image_bytes()
-    with patch("media_utils._ocr_image_sync", return_value=[("คำทดสอบ", 0.9)]) as mock_ocr:
+    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำทดสอบ")) as mock_get_engine:
         result1 = await ocr_image_bytes(image_bytes, user_id=1)
         assert "คำทดสอบ" in result1
 
         result2 = await ocr_image_bytes(image_bytes, user_id=1)
         assert result2 == result1
 
-    # เรียก _ocr_image_sync แค่ครั้งเดียวแม้จะส่งภาพเดียวกัน 2 ครั้ง
-    assert mock_ocr.call_count == 1
+    # เรียก _get_ocr_engine แค่ครั้งเดียวแม้จะส่งภาพเดียวกัน 2 ครั้ง (cache hit ครั้งที่ 2)
+    assert mock_get_engine.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -247,7 +265,7 @@ async def test_ocr_cache_miss_different_image():
     """ภาพต่างกัน → cache miss → เรียก OCR แยกกัน"""
     image1 = make_static_image_bytes(width=100, height=100, color=(255, 0, 0))
     image2 = make_static_image_bytes(width=200, height=200, color=(0, 255, 0))
-    with patch("media_utils._ocr_image_sync", return_value=[("text", 0.9)]):
+    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="text")):
         result1 = await ocr_image_bytes(image1, user_id=1)
         result2 = await ocr_image_bytes(image2, user_id=1)
 
@@ -260,15 +278,13 @@ async def test_ocr_cache_miss_different_image():
 
 @pytest.mark.asyncio
 async def test_per_user_rate_limit_blocks_excess():
-    """ผู้ใช้เดียวกันส่งเกิน OCR_USER_RATE_limit ครั้ง → ครั้งถัดไปถูกบล็อก"""
+    """ผู้ใช้เดียวกันส่งเกิน OCR_USER_RATE_LIMIT ครั้ง → ครั้งถัดไปถูกบล็อก"""
     user_id = 42
 
-    # อนุญาตได้ OCR_USER_RATE_LIMIT ครั้ง
     for i in range(OCR_USER_RATE_LIMIT):
         allowed = await _check_user_rate_limit(user_id)
         assert allowed is True, f"Request {i + 1} ควรถูกอนุญาต"
 
-    # ครั้งถัดไปถูกบล็อก
     allowed = await _check_user_rate_limit(user_id)
     assert allowed is False, "คำขอที่เกินโควตาต้องถูกบล็อก"
 
@@ -279,12 +295,10 @@ async def test_per_user_rate_limit_different_users_not_affected():
     user_a = 1
     user_b = 2
 
-    # ผู้ใช้ A ใช้โควตาหมด
     for _ in range(OCR_USER_RATE_LIMIT):
         await _check_user_rate_limit(user_a)
 
     assert await _check_user_rate_limit(user_a) is False
-    # ผู้ใช้ B ยังส่งได้ตามปกติ
     assert await _check_user_rate_limit(user_b) is True
 
 
@@ -302,10 +316,56 @@ async def test_ocr_semaphore_timeout_skips_ocr():
         await _ocr_semaphore.acquire()
 
     try:
-        # เรียก OCR → ต้องรอคิวแล้ว timeout
         result = await ocr_image_bytes(image_bytes, user_id=1)
         assert result == "", "ควรคืนสตริงว่างเมื่อเซมาฟอร์เต็มและรอคิวเกินเวลา"
     finally:
-        # ปลดเซมาฟอร์ทุกสล็อตที่ยึดไว้
         for _ in range(OCR_MAX_CONCURRENCY):
             _ocr_semaphore.release()
+
+
+# ---------------------------------------------------------------------------
+# Integration Test (จำลอง Discord event loop จริง, ห้าม Mock LineEngine)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_extract_media_from_message_real_engine_thai_text():
+    """Integration test: เรียก extract_media_from_message จริงผ่าน event loop เหมือน Discord จริง
+    โดยไม่ mock LineEngine ใช้ mock เฉพาะ download_image_bytes เท่านั้น
+    """
+    # สร้างภาพที่มีข้อความภาษาไทยจริง
+    font_paths = [
+        "/usr/share/fonts/truetype/tlwg/TlwgTypo.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    font = None
+    for fp in font_paths:
+        try:
+            font = ImageFont.truetype(fp, 40)
+            break
+        except Exception:
+            continue
+
+    img = Image.new("RGB", (500, 200), color=(255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    if font:
+        draw.text((20, 40), "ทดสอบภาษาไทย", fill=(0, 0, 0), font=font)
+    else:
+        draw.rectangle([50, 50, 200, 150], fill=(0, 0, 0))
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    image_bytes = buf.getvalue()
+
+    mock_message = MagicMock()
+    mock_message.attachments = [make_mock_attachment("thai.png", "https://example.com/thai.png", size=1000)]
+    mock_message.stickers = []
+    mock_message.embeds = []
+
+    # mock เฉพาะ download_image_bytes (ไม่ mock LineEngine)
+    with patch("media_utils.download_image_bytes", return_value=image_bytes):
+        result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+
+    assert len(result) == 1
+    # LineEngine จริงควรอ่าน "ทดสอบภาษาไทย" ออกมาได้
+    assert "ทดสอบ" in result[0] or "ภาษาไทย" in result[0], f"Expected Thai text in OCR result, got: {result[0]}"

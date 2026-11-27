@@ -26,6 +26,7 @@ from profiler import evaluate_user_profile
 from profile_views import ChannelSelectFallbackView, ProfileReportView, scrape_channel_history
 from typesafe import AsyncTypeSafe, ProviderConfig
 from container import create_container, create_container_view
+import media_utils
 
 # Configure logging
 logging.basicConfig(
@@ -52,6 +53,14 @@ class JevModerationBot(commands.Bot):
         # Initialize database schemas once
         await db_instance.init_db()
         logger.info("Connected to database successfully.")
+
+        # Preload OpenThai 2.2 LineEngine OCR engine if image moderation is enabled
+        if config.ENABLE_IMAGE_MODERATION:
+            try:
+                await media_utils._get_ocr_engine()
+                logger.info("[INFO] OpenThai 2.2 LineEngine preloaded and ready!")
+            except Exception as exc:
+                logger.exception("Failed to preload OpenThai 2.2 LineEngine: %s", exc)
 
     async def on_ready(self) -> None:
         """Fires on initial ready and reconnects without re-running heavy startup logic."""

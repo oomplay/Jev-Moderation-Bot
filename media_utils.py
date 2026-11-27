@@ -36,13 +36,43 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 # OCR confidence threshold (0.0–1.0)
 OCR_CONFIDENCE_THRESHOLD = 0.25
 
-# OpenThai 2.1 OCR Text singleton (lazy initialization)
+# OpenThai 2.2 LineEngine singleton (lazy initialization)
 _ocr_engine = None
 _ocr_engine_lock = asyncio.Lock()
 
 # Model directory (gitignored — never committed to public repo)
-OCR_MODEL_DIR = Path(".models/openthai_ocr_text")
+# Use absolute path based on this file's location so CWD changes never break it.
+OCR_MODEL_DIR = Path(__file__).resolve().parent / ".models" / "openthai_ocr_text"
 OCR_REPO_ID = "iapp/OpenThai2.2-OCR-Text-20261127"
+
+
+def _ensure_ocr_deps() -> bool:
+    """ตรวจสอบว่าแพ็กเกจที่จำเป็นสำหรับ OpenThai OCR ติดตั้งครบหรือไม่.
+
+    ถ้าขาดแพ็กเกจใดให้ log error พร้อมแนะนำให้รันด้วย .venv/bin/python main.py
+    และคืนค่า False ให้เรียกผู้จัดการหยุดการโหลดโมเดลอย่างปลอดภัย
+    """
+    missing: List[str] = []
+    for module_name, package_name in [
+        ("onnxruntime", "onnxruntime"),
+        ("cv2", "opencv-python-headless"),
+        ("pyclipper", "pyclipper"),
+        ("huggingface_hub", "huggingface_hub"),
+    ]:
+        try:
+            __import__(module_name)
+        except ImportError:
+            missing.append(package_name)
+
+    if missing:
+        logger.error(
+            "Missing OCR dependency package(s): %s. "
+            "Please install requirements first (.venv/bin/python -m pip install -r requirements.txt) "
+            "and run the bot with: .venv/bin/python main.py",
+            ", ".join(missing),
+        )
+        return False
+    return True
 
 # ---------------------------------------------------------------------------
 # SHA-256 LRU Cache (max 256 entries) — คืนค่าจากแคชทันทีเมื่อภาพซ้ำ
@@ -177,6 +207,12 @@ async def _get_ocr_engine():
         if _ocr_engine is not None:
             return _ocr_engine
 
+        # Verify required OCR dependency packages are installed before downloading model
+        if not _ensure_ocr_deps():
+            raise ImportError(
+                "Required OCR dependency packages are missing; see error log above."
+            )
+
         logger.info(
             "Downloading OpenThai 2.2 OCR Text model (%s) — this may take a few seconds on first use.",
             OCR_REPO_ID,
@@ -216,79 +252,59 @@ async def _get_ocr_engine():
         return _ocr_engine
 
 
-def _ocr_image_sync(pil_image: Image.Image) -> List[Tuple[str, float]]:
-    """Run OpenThai 2.2 LineEngine on a PIL Image via engine.transcribe (blocking-compatible wrapper for asyncio.to_thread).
-
-    Converts the PIL Image to PNG bytes, then calls engine.transcribe(png_bytes)
-    (an async method) inside a new event loop on this thread.
-    Returns a list of (text, confidence) tuples with confidence > OCR_CONFIDENCE_THRESHOLD.
-    LineEngine.transcribe() returns text with per-line confidence.
-    """
-    try:
-        engine = _ocr_engine
-        if engine is None:
-            logger.warning("OpenThai 2.2 LineEngine not loaded; cannot OCR.")
-            return []
-        # Convert PIL Image to PNG bytes for engine.transcribe
-        buf = io.BytesIO()
-        pil_image.save(buf, format="PNG")
-        png_bytes = buf.getvalue()
-        # engine.transcribe is async; run it safely in this thread.
-        # In production this runs inside asyncio.to_thread (a fresh thread with
-        # no running event loop), so run_until_complete works directly.
-        # If called from within an async context (loop already running), dispatch
-        # to a worker thread to avoid blocking the caller's loop.
-        import asyncio as _asyncio
-        import concurrent.futures as _cf
-
-        try:
-            loop = _asyncio.get_event_loop()
-            if loop.is_running():
-                with _cf.ThreadPoolExecutor() as ex:
-                    future = ex.submit(_asyncio.run, engine.transcribe(png_bytes))
-                    result = future.result()
-            else:
-                result = loop.run_until_complete(engine.transcribe(png_bytes))
-        except RuntimeError:
-            loop = _asyncio.new_event_loop()
-            _asyncio.set_event_loop(loop)
-            result = loop.run_until_complete(engine.transcribe(png_bytes))
-            loop.close()
-        # result is expected to be a dict with key "text"
-        if isinstance(result, dict):
-            text = result.get("text", "")
-        elif isinstance(result, str):
-            text = result
-        else:
-            text = str(result)
-
-        texts: List[Tuple[str, float]] = []
-        if text and text.strip():
-            # LineEngine returns text; assign default confidence 1.0 (passes threshold)
-            texts.append((text.strip(), 1.0))
-        return texts
-    except Exception as exc:
-        logger.exception("OpenThai 2.2 LineEngine read failed: %s", exc)
-        return []
-
-
 async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
-    """OCR ภายใน: ย่อภาพถ้าจำเป็นแล้วรัน LineEngine (ไม่มี cache / rate-limit / semaphore)
+    """OCR ภายใน: ย่อภาพถ้าจำเป็นแล้วรัน LineEngine.transcribe โดยตรงใต้ async pipeline.
+
+    ไม่สร้าง nested event loop ซ้อน: ย่อภาพ + แปลงเป็น PNG bytes ผ่าน asyncio.to_thread
+    (blocking I/O เท่านั้น) แล้วค่อย await engine.transcribe(png_bytes) โดยตรงใน event loop
+    เดียวกับที่เรียกมา (เช่น discord.py event loop หรือ asyncio.run ของเทสต์)
 
     ใช้สำหรับเรียกซ้ำภายใน ocr_media_bytes (เฟรมของ GIF) โดยที่
     cache/rate-limit/semaphore ถูกจัดการในระดับบนแล้ว
     """
-    img = _load_image_from_bytes(image_bytes)
-    if img is None:
+    engine = await _get_ocr_engine()
+    if engine is None:
+        logger.warning("OpenThai 2.2 LineEngine not loaded; cannot OCR.")
         return ""
-    img = _downscale_image_if_needed(img, OCR_MAX_DIMENSION)
 
-    detections = await asyncio.to_thread(_ocr_image_sync, img)
-    if not detections:
+    # ย่อภาพ + แปลงเป็น PNG bytes ใน worker thread (blocking I/O เท่านั้น, ไม่มี event loop)
+    def _prepare_png_bytes() -> Optional[bytes]:
+        try:
+            img = _load_image_from_bytes(image_bytes)
+            if img is None:
+                return None
+            img = _downscale_image_if_needed(img, OCR_MAX_DIMENSION)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            return buf.getvalue()
+        except Exception as exc:
+            logger.warning("Error preparing image bytes for OCR: %s", exc)
+            return None
+
+    png_bytes = await asyncio.to_thread(_prepare_png_bytes)
+    if png_bytes is None:
         return ""
-    combined = " ".join(text for text, _conf in detections)
-    logger.info("Local OCR result: %s", combined)
-    return combined
+
+    # เรียก engine.transcribe โดยตรงใน async context เดียวกัน (LineEngine มี worker pool ภายในตัวแล้ว)
+    try:
+        result = await engine.transcribe(png_bytes)
+    except Exception as exc:
+        logger.exception("OpenThai 2.2 LineEngine.transcribe failed: %s", exc)
+        return ""
+
+    # result is expected to be a dict with key "text"
+    if isinstance(result, dict):
+        text = result.get("text", "")
+    elif isinstance(result, str):
+        text = result
+    else:
+        text = str(result)
+
+    if text and text.strip():
+        combined = text.strip()
+        logger.info("Local OCR result: %s", combined)
+        return combined
+    return ""
 
 
 async def ocr_image_bytes(image_bytes: bytes, user_id: Optional[int] = None) -> str:
@@ -331,7 +347,7 @@ async def ocr_image_bytes(image_bytes: bytes, user_id: Optional[int] = None) -> 
         return ""
 
     try:
-        # Step 4-5: Downscale + EasyOCR
+        # Step 4-5: Downscale + LineEngine
         result = await _ocr_image_bytes_internal(image_bytes)
 
         # Step 6: Store in cache
