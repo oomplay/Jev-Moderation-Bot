@@ -157,7 +157,9 @@ async def evaluate_user_profile(
         ),
     ]
 
-    target_model = model or getattr(client, "model", "jev-latest")
+    target_model = model or getattr(client, "model", "gpt-4o-mini")
+    if not target_model or target_model == "jev-latest":
+        target_model = getattr(client, "model", "gpt-4o-mini")
     try:
         response: TypeSafeEvaluationResponse = await client.evaluate(
             state=state_summary,

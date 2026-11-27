@@ -83,7 +83,7 @@ def make_mock_typesafe_response(
     q_action = QuestionResult("recommended_action", "choice", {"choice": action, "confidence": 0.92})
 
     return TypeSafeEvaluationResponse(
-        model="jev-latest",
+        model="gpt-4o-mini",
         questions={
             "is_scammy": q_scam,
             "is_spammy": q_spam,

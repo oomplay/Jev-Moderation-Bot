@@ -1,8 +1,11 @@
-"""Unit tests for the typesafe SDK adapter (typesafe/__init__.py)."""
+"""Unit tests for the OpenAI-compatible adapter (typesafe/__init__.py)."""
 
 from __future__ import annotations
 
 import pytest
+import os
+import time
+import config
 from unittest.mock import AsyncMock, MagicMock, patch
 from typesafe import (
     AsyncTypeSafe,
@@ -14,42 +17,44 @@ from typesafe import (
     TypeSafeAPIError,
     TypeSafeRateLimitError,
     TypeSafeAuthenticationError,
+    TypeSafeInternalServerError,
+    ProviderConfig,
 )
 
 
 def test_choice_and_noul_dataclasses():
     c = Choice(
-        id="spam_classification",
-        options=["LEGITIMATE", "SPAM", "SCAM_LINK"],
-        description="Classify message content",
+        id="politeness_classification",
+        options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+        description="Classify message politeness",
     )
-    assert c.id == "spam_classification"
+    assert c.id == "politeness_classification"
     assert len(c.options) == 3
-    assert c.description == "Classify message content"
+    assert c.description == "Classify message politeness"
     assert c.criteria is None
 
     n = Noul(
-        id="requires_immediate_ban",
-        description="Is this an explicit malicious scam attempt?",
+        id="requires_immediate_action",
+        description="Is this severe harassment requiring urgent moderator attention?",
     )
-    assert n.id == "requires_immediate_ban"
-    assert n.description == "Is this an explicit malicious scam attempt?"
+    assert n.id == "requires_immediate_action"
+    assert n.description == "Is this severe harassment requiring urgent moderator attention?"
 
 
 def test_question_result_attributes():
     # Choice result
     raw_choice = {
         "type": "choice",
-        "choice": "SCAM_LINK",
+        "choice": "IMPOLITE",
         "confidence": 0.98,
-        "probabilities": {"LEGITIMATE": 0.01, "SPAM": 0.01, "SCAM_LINK": 0.98},
+        "probabilities": {"POLITE": 0.01, "IMPOLITE": 0.97, "SEVERE_TOXIC": 0.02},
     }
     q_choice = QuestionResult("test_choice", "choice", raw_choice)
     assert q_choice.id == "test_choice"
-    assert q_choice.choice == "SCAM_LINK"
+    assert q_choice.choice == "IMPOLITE"
     assert q_choice.confidence == 0.98
-    assert q_choice.probabilities["SCAM_LINK"] == 0.98
-    assert q_choice["choice"] == "SCAM_LINK"
+    assert q_choice.probabilities["IMPOLITE"] == 0.97
+    assert q_choice["choice"] == "IMPOLITE"
     assert repr(q_choice).startswith("QuestionResult(id='test_choice'")
 
     # Noul result
@@ -65,21 +70,21 @@ def test_question_result_attributes():
 
 
 def test_evaluation_response_properties():
-    q_choice = QuestionResult("spam", "choice", {"choice": "SPAM", "confidence": 0.85})
-    q_noul = QuestionResult("ban", "noul", {"noul": 0.20})
+    q_choice = QuestionResult("politeness", "choice", {"choice": "IMPOLITE", "confidence": 0.85})
+    q_noul = QuestionResult("action", "noul", {"noul": 0.20})
 
     resp = TypeSafeEvaluationResponse(
-        model="jev-latest",
-        questions={"spam": q_choice, "ban": q_noul},
+        model="gpt-4o-mini",
+        questions={"politeness": q_choice, "action": q_noul},
         usage={"input_tokens": 100, "output_tokens": 20},
     )
 
-    assert resp.model == "jev-latest"
-    assert resp.questions["spam"].choice == "SPAM"
-    assert resp.answers["ban"].noul == 0.20
-    assert "spam" in resp.choices
-    assert "ban" in resp.nouls
-    assert resp["spam"] is q_choice
+    assert resp.model == "gpt-4o-mini"
+    assert resp.questions["politeness"].choice == "IMPOLITE"
+    assert resp.answers["action"].noul == 0.20
+    assert "politeness" in resp.choices
+    assert "action" in resp.nouls
+    assert resp["politeness"] is q_choice
     assert resp.usage["input_tokens"] == 100
 
 
@@ -88,179 +93,602 @@ async def test_async_typesafe_evaluate_http_fallback():
     client = AsyncTypeSafe(api_key="mock_api_key")
 
     mock_http_response = {
-        "model": "jev-latest",
-        "answers": {
-            "spam_classification": {
-                "type": "choice",
-                "choice": "SCAM_LINK",
-                "confidence": 0.99,
-                "probabilities": {"LEGITIMATE": 0.0, "SPAM": 0.01, "SCAM_LINK": 0.99},
-            },
-            "requires_immediate_ban": {
-                "type": "noul",
-                "noul": 0.96,
-            },
-        },
-        "usage": {"input_tokens": 150, "output_tokens": 35},
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        '{ "answers": {'
+                        '  "politeness_classification": {'
+                        '    "type": "choice",'
+                        '    "choice": "IMPOLITE",'
+                        '    "confidence": 0.99,'
+                        '    "probabilities": {"POLITE": 0.0, "IMPOLITE": 0.99, "SEVERE_TOXIC": 0.01}'
+                        '  },'
+                        '  "requires_immediate_action": {'
+                        '    "type": "noul",'
+                        '    "noul": 0.96}'
+                        '}}'
+                    )
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 150, "completion_tokens": 35},
     }
 
     questions = [
         Choice(
-            id="spam_classification",
-            options=["LEGITIMATE", "SPAM", "SCAM_LINK"],
-            description="Classify message",
+            id="politeness_classification",
+            options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+            description="Classify message politeness",
         ),
         Noul(
-            id="requires_immediate_ban",
-            description="Require immediate ban?",
+            id="requires_immediate_action",
+            description="Require immediate action?",
         ),
     ]
 
-    with patch("typesafe._HAS_SDK", False):
-        with patch("httpx.AsyncClient.post") as mock_post:
-            mock_resp = AsyncMock()
-            mock_resp.json.return_value = mock_http_response
-            mock_resp.raise_for_status = lambda: None
-            mock_post.return_value = mock_resp
+    with patch("httpx.AsyncClient.post") as mock_post:
+        mock_resp = AsyncMock()
+        mock_resp.json.return_value = mock_http_response
+        mock_resp.raise_for_status = lambda: None
+        mock_post.return_value = mock_resp
 
-            resp = await client.evaluate("Test state message", questions)
+        resp = await client.evaluate("Test state message", questions)
 
-            assert resp.model == "jev-latest"
-            assert resp.questions["spam_classification"].choice == "SCAM_LINK"
-            assert resp.questions["spam_classification"].confidence == 0.99
-            assert resp.questions["requires_immediate_ban"].noul == 0.96
-            assert resp.usage["input_tokens"] == 150
+        assert resp.model == "gpt-4o-mini"
+        assert resp.questions["politeness_classification"].choice == "IMPOLITE"
+        assert resp.questions["politeness_classification"].confidence == 0.99
+        assert resp.questions["requires_immediate_action"].noul == 0.96
+        assert resp.usage["input_tokens"] == 150
+        assert resp.usage["output_tokens"] == 35
 
 
 @pytest.mark.asyncio
 async def test_async_typesafe_rate_limit_no_fallback():
     client = AsyncTypeSafe(api_key="mock_api_key")
-    questions = [Choice(id="spam_classification", options=["LEGITIMATE", "SPAM"])]
+    questions = [Choice(id="politeness_classification", options=["POLITE", "IMPOLITE"])]
 
     rate_limit_err = TypeSafeRateLimitError(
         status=429,
         body={"error": "Rate limit exceeded"},
         headers={"retry-after": "30"},
         message="Too Many Requests",
-        endpoint="https://api.typesafe.ai/v1/systemone",
+        endpoint="https://api.openai.com/v1/chat/completions",
     )
 
-    with patch("typesafe._HAS_SDK", True):
-        with patch("typesafe._SdkAsyncClient") as mock_sdk_client_cls:
-            mock_client_instance = AsyncMock()
-            mock_client_instance.__aenter__.return_value = mock_client_instance
-            mock_client_instance.system_one.side_effect = rate_limit_err
-            mock_sdk_client_cls.return_value = mock_client_instance
+    with patch("httpx.AsyncClient.post") as mock_http_post:
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 429
+        mock_resp.headers = {"retry-after": "30"}
+        mock_resp.json = MagicMock(return_value={"error": {"message": "Rate limit exceeded"}})
+        mock_resp.text = '{"error": {"message": "Rate limit exceeded"}}'
+        mock_http_post.return_value = mock_resp
 
-            with patch("httpx.AsyncClient.post") as mock_http_post:
-                with pytest.raises(TypeSafeRateLimitError) as exc_info:
-                    await client.evaluate("Test spam message", questions)
+        with pytest.raises(TypeSafeRateLimitError) as exc_info:
+            await client.evaluate("Test impolite message", questions)
 
-                assert exc_info.value.status == 429
-                # Verify that HTTP fallback was NEVER invoked on 429!
-                mock_http_post.assert_not_called()
+        assert exc_info.value.status == 429
+        assert getattr(exc_info.value, "retry_after_ms", None) == 30000.0
 
 
 @pytest.mark.asyncio
 async def test_async_typesafe_auth_error_no_fallback():
     client = AsyncTypeSafe(api_key="bad_api_key")
-    questions = [Choice(id="spam_classification", options=["LEGITIMATE", "SPAM"])]
+    questions = [Choice(id="politeness_classification", options=["POLITE", "IMPOLITE"])]
 
-    auth_err = TypeSafeAuthenticationError(
-        status=401,
-        body={"error": "Invalid API key"},
-        headers={},
-        message="Unauthorized",
-        endpoint="https://api.typesafe.ai/v1/systemone",
-    )
+    with patch("httpx.AsyncClient.post") as mock_http_post:
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 401
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value={"error": {"message": "Invalid API key"}})
+        mock_resp.text = '{"error": {"message": "Invalid API key"}}'
+        mock_http_post.return_value = mock_resp
 
-    with patch("typesafe._HAS_SDK", True):
-        with patch("typesafe._SdkAsyncClient") as mock_sdk_client_cls:
-            mock_client_instance = AsyncMock()
-            mock_client_instance.__aenter__.return_value = mock_client_instance
-            mock_client_instance.system_one.side_effect = auth_err
-            mock_sdk_client_cls.return_value = mock_client_instance
+        with pytest.raises(TypeSafeAuthenticationError) as exc_info:
+            await client.evaluate("Test impolite message", questions)
 
-            with patch("httpx.AsyncClient.post") as mock_http_post:
-                with pytest.raises(TypeSafeAuthenticationError) as exc_info:
-                    await client.evaluate("Test spam message", questions)
-
-                assert exc_info.value.status == 401
-                # Verify that HTTP fallback was NEVER invoked on 401!
-                mock_http_post.assert_not_called()
+        assert exc_info.value.status == 401
 
 
 @pytest.mark.asyncio
-async def test_async_typesafe_unexpected_error_falls_back_to_http():
+async def test_async_typesafe_json_markdown_stripping():
+    """Test that markdown ```json fences are stripped before parsing."""
     client = AsyncTypeSafe(api_key="mock_api_key")
-    questions = [Choice(id="spam_classification", options=["LEGITIMATE", "SPAM"])]
 
     mock_http_response = {
-        "model": "jev-latest",
-        "answers": {
-            "spam_classification": {
-                "type": "choice",
-                "choice": "LEGITIMATE",
-                "confidence": 0.95,
-            },
-        },
-        "usage": {"input_tokens": 100, "output_tokens": 10},
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        "```json\n"
+                        '{ "answers": {'
+                        '  "politeness_classification": {'
+                        '    "type": "choice",'
+                        '    "choice": "POLITE",'
+                        '    "confidence": 0.95'
+                        '  }'
+                        '}}'
+                        "\n```"
+                    )
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 10},
     }
 
-    with patch("typesafe._HAS_SDK", True):
-        with patch("typesafe._SdkAsyncClient") as mock_sdk_client_cls:
-            mock_client_instance = AsyncMock()
-            mock_client_instance.__aenter__.return_value = mock_client_instance
-            # Raise non-4xx exception (e.g. internal SDK serialization/runtime issue)
-            mock_client_instance.system_one.side_effect = RuntimeError("SDK internal serialization error")
-            mock_sdk_client_cls.return_value = mock_client_instance
+    questions = [
+        Choice(
+            id="politeness_classification",
+            options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+            description="Classify message politeness",
+        ),
+    ]
 
-            with patch("httpx.AsyncClient.post") as mock_http_post:
-                mock_resp = AsyncMock()
-                mock_resp.status_code = 200
-                mock_resp.json.return_value = mock_http_response
-                mock_resp.raise_for_status = lambda: None
-                mock_http_post.return_value = mock_resp
+    with patch("httpx.AsyncClient.post") as mock_post:
+        mock_resp = AsyncMock()
+        mock_resp.json.return_value = mock_http_response
+        mock_resp.raise_for_status = lambda: None
+        mock_post.return_value = mock_resp
 
-                resp = await client.evaluate("Test message", questions)
+        resp = await client.evaluate("Hello everyone", questions)
 
-                assert resp.model == "jev-latest"
-                assert resp.questions["spam_classification"].choice == "LEGITIMATE"
-                # Verify that HTTP fallback WAS called!
-                mock_http_post.assert_called_once()
+        assert resp.questions["politeness_classification"].choice == "POLITE"
+        assert resp.questions["politeness_classification"].confidence == 0.95
+
+
+@pytest.mark.asyncio
+async def test_async_typesafe_no_api_key_ollama():
+    """Test that Authorization header is omitted when no API key (Ollama case)."""
+    client = AsyncTypeSafe(api_key="")
+
+    mock_http_response = {
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "message": {
+                    "content": '{ "answers": { "politeness_classification": { "type": "choice", "choice": "POLITE" } } }'
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+    }
+
+    questions = [
+        Choice(
+            id="politeness_classification",
+            options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+            description="Classify message politeness",
+        ),
+    ]
+
+    with patch.dict(os.environ, {"CUSTOM_API_KEY": "", "TYPESAFE_API_KEY": ""}, clear=False):
+        client = AsyncTypeSafe(api_key="")
+        with patch("httpx.AsyncClient.post") as mock_post:
+            mock_resp = AsyncMock()
+            mock_resp.json.return_value = mock_http_response
+            mock_resp.raise_for_status = lambda: None
+            mock_post.return_value = mock_resp
+
+            await client.evaluate("Hello", questions)
+
+            # Verify Authorization header was NOT sent (no api_key)
+            call_args = mock_post.call_args
+            headers = call_args[1]["headers"]
+            assert "Authorization" not in headers
 
 
 @pytest.mark.asyncio
 async def test_http_fallback_maps_401_and_429_to_typed_exceptions():
     client = AsyncTypeSafe(api_key="mock_api_key")
-    questions = [Choice(id="spam_classification", options=["LEGITIMATE", "SPAM"])]
+    questions = [Choice(id="politeness_classification", options=["POLITE", "IMPOLITE"])]
 
     # Test 401 mapping
-    with patch("typesafe._HAS_SDK", False):
-        with patch("httpx.AsyncClient.post") as mock_post:
-            mock_resp_401 = AsyncMock()
-            mock_resp_401.status_code = 401
-            mock_resp_401.headers = {}
-            mock_resp_401.json = MagicMock(return_value={"error": {"message": "Invalid credentials"}})
-            mock_resp_401.text = '{"error": {"message": "Invalid credentials"}}'
-            mock_post.return_value = mock_resp_401
+    with patch("httpx.AsyncClient.post") as mock_post:
+        mock_resp_401 = AsyncMock()
+        mock_resp_401.status_code = 401
+        mock_resp_401.headers = {}
+        mock_resp_401.json = MagicMock(return_value={"error": {"message": "Invalid credentials"}})
+        mock_resp_401.text = '{"error": {"message": "Invalid credentials"}}'
+        mock_post.return_value = mock_resp_401
 
-            with pytest.raises(TypeSafeAuthenticationError) as exc_info:
-                await client.evaluate("Test message", questions)
-            assert exc_info.value.status == 401
+        with pytest.raises(TypeSafeAuthenticationError) as exc_info:
+            await client.evaluate("Test message", questions)
+        assert exc_info.value.status == 401
 
     # Test 429 mapping
-    with patch("typesafe._HAS_SDK", False):
-        with patch("httpx.AsyncClient.post") as mock_post:
-            mock_resp_429 = AsyncMock()
-            mock_resp_429.status_code = 429
-            mock_resp_429.headers = {"retry-after": "60"}
-            mock_resp_429.json = MagicMock(return_value={"error": {"message": "Rate limit reached"}})
-            mock_resp_429.text = '{"error": {"message": "Rate limit reached"}}'
-            mock_post.return_value = mock_resp_429
+    with patch("httpx.AsyncClient.post") as mock_post:
+        mock_resp_429 = AsyncMock()
+        mock_resp_429.status_code = 429
+        mock_resp_429.headers = {"retry-after": "60"}
+        mock_resp_429.json = MagicMock(return_value={"error": {"message": "Rate limit reached"}})
+        mock_resp_429.text = '{"error": {"message": "Rate limit reached"}}'
+        mock_post.return_value = mock_resp_429
 
-            with pytest.raises(TypeSafeRateLimitError) as exc_info:
-                await client.evaluate("Test message", questions)
-            assert exc_info.value.status == 429
-            assert getattr(exc_info.value, "retry_after_ms", None) == 60000.0
+        with pytest.raises(TypeSafeRateLimitError) as exc_info:
+            await client.evaluate("Test message", questions)
+        assert exc_info.value.status == 429
+        assert getattr(exc_info.value, "retry_after_ms", None) == 60000.0
+
+
+@pytest.mark.asyncio
+async def test_async_typesafe_clamp_values():
+    """Test that probabilities and scores are clamped to 0.0-1.0."""
+    client = AsyncTypeSafe(api_key="mock_api_key")
+
+    mock_http_response = {
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        '{ "answers": {'
+                        '  "politeness_classification": {'
+                        '    "type": "choice",'
+                        '    "choice": "IMPOLITE",'
+                        '    "confidence": 1.5,'
+                        '    "probabilities": {"POLITE": -0.1, "IMPOLITE": 2.0, "SEVERE_TOXIC": 0.5}'
+                        '  }'
+                        '}}'
+                    )
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+    }
+
+    questions = [
+        Choice(
+            id="politeness_classification",
+            options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+            description="Classify message politeness",
+        ),
+    ]
+
+    with patch("httpx.AsyncClient.post") as mock_post:
+        mock_resp = AsyncMock()
+        mock_resp.json.return_value = mock_http_response
+        mock_resp.raise_for_status = lambda: None
+        mock_post.return_value = mock_resp
+
+        resp = await client.evaluate("Test message", questions)
+
+        q = resp.questions["politeness_classification"]
+        assert q.confidence == 1.0  # clamped
+        assert q.probabilities["POLITE"] == 0.0  # clamped
+        assert q.probabilities["IMPOLITE"] == 1.0  # clamped
+        assert q.probabilities["SEVERE_TOXIC"] == 0.5
+
+
+@pytest.mark.asyncio
+async def test_async_typesafe_invalid_choice_validated():
+    """Test that invalid choice is replaced with first valid option."""
+    client = AsyncTypeSafe(api_key="mock_api_key")
+
+    mock_http_response = {
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        '{ "answers": {'
+                        '  "politeness_classification": {'
+                        '    "type": "choice",'
+                        '    "choice": "INVALID_OPTION",'
+                        '    "confidence": 0.9'
+                        '  }'
+                        '}}'
+                    )
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+    }
+
+    questions = [
+        Choice(
+            id="politeness_classification",
+            options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+            description="Classify message politeness",
+        ),
+    ]
+
+    with patch("httpx.AsyncClient.post") as mock_post:
+        mock_resp = AsyncMock()
+        mock_resp.json.return_value = mock_http_response
+        mock_resp.raise_for_status = lambda: None
+        mock_post.return_value = mock_resp
+
+        resp = await client.evaluate("Test message", questions)
+
+        # Invalid choice should fall back to first option
+        assert resp.questions["politeness_classification"].choice == "POLITE"
+
+
+import httpx
+
+
+# ---------------------------------------------------------------------------
+# Multi-Provider Fallback Tests
+# ---------------------------------------------------------------------------
+
+def _make_success_response(model: str = "gpt-4o-mini") -> dict:
+    return {
+        "model": model,
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        '{ "answers": {'
+                        '  "politeness_classification": {'
+                        '    "type": "choice",'
+                        '    "choice": "POLITE",'
+                        '    "confidence": 0.95'
+                        '  }'
+                        '}}'
+                    )
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 5},
+    }
+
+
+def _make_500_response() -> AsyncMock:
+    mock_resp = AsyncMock()
+    mock_resp.status_code = 500
+    mock_resp.headers = {}
+    mock_resp.json = MagicMock(return_value={"error": {"message": "Internal Server Error"}})
+    mock_resp.text = '{"error": {"message": "Internal Server Error"}}'
+    return mock_resp
+
+
+def _make_429_response(retry_after: str = "30") -> AsyncMock:
+    mock_resp = AsyncMock()
+    mock_resp.status_code = 429
+    mock_resp.headers = {"retry-after": retry_after}
+    mock_resp.json = MagicMock(return_value={"error": {"message": "Rate limit exceeded"}})
+    mock_resp.text = '{"error": {"message": "Rate limit exceeded"}}'
+    return mock_resp
+
+
+@pytest.mark.asyncio
+async def test_multi_provider_fallback_on_500():
+    """Provider 1 returns 500, provider 2 succeeds."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="model-2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
+
+    questions = [
+        Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
+    ]
+
+    call_urls = []
+
+    async def fake_post(*args, **kwargs):
+        url = args[0] if args else kwargs.get('url', '')
+        call_urls.append(url)
+        if "p1" in url:
+            return _make_500_response()
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value=_make_success_response(model="model-2"))
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        resp = await client.evaluate("Hello", questions)
+
+    assert resp.questions["politeness_classification"].choice == "POLITE"
+    # Should have called p1 first (failed), then p2 (succeeded)
+    assert len(call_urls) == 2
+    assert "p1.example.com" in call_urls[0]
+    assert "p2.example.com" in call_urls[1]
+
+
+@pytest.mark.asyncio
+async def test_multi_provider_fallback_on_timeout():
+    """Provider 1 times out, provider 2 succeeds."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="model-2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
+
+    questions = [
+        Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
+    ]
+
+    async def fake_post(*args, **kwargs):
+        url = args[0] if args else kwargs.get('url', '')
+        if "p1" in url:
+            raise httpx.TimeoutException("Request timed out")
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value=_make_success_response(model="model-2"))
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        resp = await client.evaluate("Hello", questions)
+
+    assert resp.questions["politeness_classification"].choice == "POLITE"
+
+@pytest.mark.asyncio
+async def test_multi_provider_fallback_on_429():
+    """Provider 1 returns 429, provider 2 succeeds."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="model-2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
+
+    questions = [
+        Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
+    ]
+
+    call_urls = []
+
+    async def fake_post(*args, **kwargs):
+        url = args[0] if args else kwargs.get('url', '')
+        call_urls.append(url)
+        if "p1" in url:
+            return _make_429_response(retry_after="30")
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value=_make_success_response(model="model-2"))
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        resp = await client.evaluate("Hello", questions)
+
+    assert resp.questions["politeness_classification"].choice == "POLITE"
+    assert len(call_urls) == 2
+    assert "p1.example.com" in call_urls[0]
+    assert "p2.example.com" in call_urls[1]
+
+    # Provider 1 should be on cooldown (retry-after 30 seconds)
+    assert time.monotonic() < client._provider_cooldown_until.get("p1", 0)
+    # Provider 2 should NOT be on cooldown (it succeeded)
+    assert client._is_provider_cooled_down(p2)
+
+@pytest.mark.asyncio
+async def test_cooldown_skips_failed_provider():
+    """After provider 1 gets 429, next message skips p1 and goes straight to p2."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="model-2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
+
+    # Manually put p1 on cooldown for 60 seconds
+    client._put_provider_on_cooldown(p1)
+
+    questions = [
+        Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
+    ]
+
+    call_urls = []
+
+    async def fake_post(*args, **kwargs):
+        url = args[0] if args else kwargs.get('url', '')
+        call_urls.append(url)
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value=_make_success_response(model="model-2"))
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        resp = await client.evaluate("Hello", questions)
+
+    assert resp.questions["politeness_classification"].choice == "POLITE"
+    # Should have skipped p1 entirely (on cooldown) and gone straight to p2
+    assert len(call_urls) == 1
+    assert "p2.example.com" in call_urls[0]
+
+@pytest.mark.asyncio
+async def test_all_providers_on_cooldown_attempts_first_anyway():
+    """If all providers are on cooldown, still attempt the first one (fail-open)."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="model-2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
+
+    # Put both providers on cooldown
+    client._put_provider_on_cooldown(p1)
+    client._put_provider_on_cooldown(p2)
+
+    questions = [
+        Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
+    ]
+
+    async def fake_post(*args, **kwargs):
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value=_make_success_response(model="model-1"))
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        resp = await client.evaluate("Hello", questions)
+
+    assert resp.questions["politeness_classification"].choice == "POLITE"
+
+@pytest.mark.asyncio
+async def test_all_providers_fail_raises_last_exception():
+    """All providers fail -> last exception is raised."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="model-2", timeout=5.0)
+    p3 = ProviderConfig(name="p3", base_url="https://p3.example.com/v1", api_key="k3", model="model-3", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2, p3])
+
+    questions = [
+        Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
+    ]
+
+    async def fake_post(*args, **kwargs):
+        return _make_500_response()
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        with pytest.raises(TypeSafeInternalServerError) as exc_info:
+            await client.evaluate("Hello", questions)
+
+    assert exc_info.value.status == 500
+
+@pytest.mark.asyncio
+async def test_single_provider_backward_compatibility():
+    """Legacy single-provider constructor still works without providers list."""
+    client = AsyncTypeSafe(api_key="mock_key", base_url="https://api.openai.com/v1", model="gpt-4o-mini")
+
+    assert len(client.providers) == 1
+    assert client.providers[0].name == "primary"
+    assert client.providers[0].model == "gpt-4o-mini"
+
+@pytest.mark.asyncio
+async def test_text_timeout_uses_provider_timeout_when_no_images():
+    """Test that provider timeout is used when no images are provided."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1])
+
+    questions = [
+        Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
+    ]
+
+    captured_timeout = {}
+
+    async def fake_post(*args, **kwargs):
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value=_make_success_response(model="model-1"))
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        original_init = httpx.AsyncClient.__init__
+
+        def capturing_init(self, *args, **kwargs):
+            captured_timeout["timeout"] = kwargs.get("timeout")
+            return original_init(self, *args, **kwargs)
+
+        with patch.object(httpx.AsyncClient, "__init__", capturing_init):
+            await client.evaluate("Hello", questions)
+
+    # Provider timeout (5.0) should be used when no images
+    assert captured_timeout.get("timeout") == 5.0
 

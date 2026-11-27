@@ -1,50 +1,59 @@
 # Jev Moderation Bot
 
-A Discord moderation bot built with Python and TypeSafe AI (Jev System One). It filters spam and scam links in real time, escalates offenses automatically, and lets moderators profile members based on their message history.
+A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev System One). It filters spam, scam links, and toxic speech in real time using **OpenAI-compatible Multi-Provider Fallback (3 providers)**, escalates offenses progressively, and includes **Local EasyOCR** for image/GIF content moderation with 4K downscaling, SHA-256 caching, per-user rate limiting, and global concurrency control.
 
-## What it does
+---
 
-- **Real-time link and spam moderation**: Analyzes messages as they arrive. If a message is flagged as spam or a scam link, it gets deleted immediately with a reason logged to Discord's server audit log.
-- **Progressive discipline**:
-  - 1st offense: Warning DM
-  - 2nd offense: Final warning DM
-  - 3rd offense: 10-minute timeout (customizable)
-  - 4th+ offenses: 1-hour timeout (customizable)
-- **User profiling (`/profile`)**: Analyzes a user's recent messages (10 to 100) and scores them across several metrics: scam risk, spamminess, noobness, toxicity, and helpfulness. Assigns a persona (e.g. beginner, regular, spammer, troll) and suggests next steps.
-- **Rolling message cache & channel fallback**:
-  - Passively logs incoming chat messages into a local SQLite database with timestamps.
-  - If a member is new or has no cached history, moderators can pick a channel from a dropdown to fetch recent messages on the fly. All scanned messages are cached so subsequent lookups are instant.
-- **Mod logs with 1-click actions**: Posts alerts to a designated `#mod-log` channel with buttons to pardon false positives or ban the user.
-- **Dynamic false-flag learning**: When an admin pardons a message, that message is saved as a safe precedent and included in future AI checks for that server, preventing repeated false alarms.
+## ✨ Key Features
 
-## Commands
+| Feature | Description |
+| :--- | :--- |
+| **Multi-Provider AI Fallback** | Up to 3 OpenAI-compatible API providers with automatic failover on 500/429/timeout errors |
+| **Progressive Discipline** | 4-stage escalation: Warning → Final Warning → 10m Timeout → 60m Timeout |
+| **Thai DM Notices** | Warning messages sent to users in Thai across all 4 offense levels |
+| **Local EasyOCR (Thai+English)** | OCR on image/GIF attachments, stickers, and embeds — no Vision API quota wasted on image-only messages |
+| **4K Downscaling** | Images larger than `OCR_MAX_DIMENSION` (1280px) are downscaled before OCR to protect RAM/CPU |
+| **SHA-256 LRU Cache** | Repeated images return cached OCR text instantly (max 256 entries) without re-running OCR |
+| **Per-User Rate Limit** | Sliding window rate limit per `user_id` (default: 3 OCR calls per 30s) |
+| **Global Concurrency Semaphore** | Limits concurrent OCR workers (default: 2) with queue timeout to prevent CPU overload |
+| **Fail-Open Architecture** | Messages are allowed through if AI evaluation fails (prevents mass deletions during outages) |
+| **Outage Monitoring** | Automatic outage warnings and recovery notices to `#mod-log` channel |
+| **Dynamic False-Flag Learning** | Pardoned messages become server-specific safe precedents for future AI checks |
+| **User Profiling (`/profile`)** | Scores members on scam risk, spamminess, toxicity, helpfulness, and noobness |
+| **Mod Log Actions** | 1-click Pardon/Ban buttons in `#mod-log` with two-step admin confirmation |
+
+---
+
+## 📋 Commands
 
 | Command | Arguments | Permission | Description |
 | :--- | :--- | :--- | :--- |
-| `/profile` | `user`, `[message_count]`, `[channel]` | Moderate Members | Builds an AI profile for a member scoring scam risk, spam, noobness, and toxicity. |
-| `/user-offenses` | `user` | Moderate Members | Lists a member's past moderation infractions and resolution status. |
-| `/set-mod-log` | `channel` | Administrator | Sets the channel where moderation alerts and action buttons are posted. |
-| `/unset-mod-log` | None | Administrator | Unsets the alert channel (actions still write to the Discord audit log). |
-| `/set-timeouts` | `first_offense_mins`, `subsequent_offense_mins` | Administrator | Configures timeout durations for the 3rd and 4th+ offenses. |
-| `/set-thresholds` | `tier1`, `tier2` | Administrator | Configures AI confidence sensitivity thresholds. |
-| `/pardon` | `user` | Administrator | Manually lifts a timeout, pardons the latest offense, and saves it as safe memory. |
-| `/export-feedback`| `file_format` (json/csv) | Administrator | Exports flagged messages and pardon history for offline review. |
-| `/mod-config` | None | Administrator | Shows current server settings and active false-flag precedent count. |
-| `/help` | None | Moderate Members | Displays an ephemeral reference guide of all available commands. |
+| `/profile` | `user`, `[message_count]`, `[channel]` | Moderate Members | Builds an AI profile for a member scoring scam risk, spam, noobness, toxicity, helpfulness |
+| `/user-offenses` | `user` | Moderate Members | Lists a member's past moderation infractions and resolution status |
+| `/set-mod-log` | `channel` | Administrator | Sets the moderation alert channel |
+| `/unset-mod-log` | None | Administrator | Unsets the alert channel |
+| `/set-timeouts` | `first_offense_mins`, `subsequent_offense_mins` | Administrator | Configures timeout durations for 3rd and 4th+ offenses |
+| `/set-thresholds` | `tier1`, `tier2` | Administrator | Configures AI confidence sensitivity thresholds |
+| `/pardon` | `user` | Administrator | Lifts timeout, pardons offense, saves as safe memory |
+| `/export-feedback` | `file_format` (json/csv) | Administrator | Exports flagged messages and pardon history |
+| `/mod-config` | None | Administrator | Shows current server settings and false-flag precedent count |
+| `/help` | None | Moderate Members | Displays ephemeral reference guide of all commands |
 
-You can also right-click any user in Discord -> **Apps** -> **Generate AI Profile** to profile them directly.
+Right-click any user in Discord → **Apps** → **Generate AI Profile** to profile them directly.
 
-## Setup
+---
+
+## 🚀 Setup
 
 ### 1. Requirements
 - Python 3.10 or newer
 - Discord bot token ([Discord Developer Portal](https://discord.com/developers/applications))
-- TypeSafe AI API key ([TypeSafe Console](https://console.typesafe.ai))
+- TypeSafe AI or OpenAI-compatible API key
 
-### 2. Install dependencies
+### 2. Install Dependencies
 ```bash
-git clone https://github.com/your-org/jev-moderation-bot.git
-cd jev-moderation-bot
+git clone https://github.com/oomplay/Jev-Moderation-Bot.git
+cd Jev-Moderation-Bot
 
 python3 -m venv venv
 source venv/bin/activate
@@ -52,17 +61,62 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### 3. Environment variables
+> **Note:** `requirements.txt` begins with `--extra-index-url https://download.pytorch.org/whl/cpu` so that `pip install` automatically pulls the CPU-only builds of `torch` and `torchvision` (small, no CUDA) on fresh Linux servers.
+
+### 3. Environment Variables
 Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
 
-Set your tokens in `.env`:
+Edit `.env` with your values:
+
 ```env
-DISCORD_TOKEN=your_discord_bot_token
-TYPESAFE_API_KEY=your_typesafe_api_key
+# Discord Bot Token (from Discord Developer Portal)
+DISCORD_TOKEN=your_discord_bot_token_here
+
+# TypeSafe AI API Key (fallback if CUSTOM_API_KEY is not set)
+TYPESAFE_API_KEY=your_typesafe_api_key_here
+
+# Custom OpenAI-compatible API Configuration (Primary Provider)
+CUSTOM_API_BASE_URL=https://api.openai.com/v1
+CUSTOM_API_KEY=your_custom_api_key_here
+CUSTOM_API_MODEL=gpt-4o-mini
+
+# Multi-Provider Fallback: Provider 2 (leave empty to disable)
+CUSTOM_API_2_BASE_URL=
+CUSTOM_API_2_KEY=
+CUSTOM_API_2_MODEL=
+
+# Multi-Provider Fallback: Provider 3 (leave empty to disable)
+CUSTOM_API_3_BASE_URL=
+CUSTOM_API_3_KEY=
+CUSTOM_API_3_MODEL=
+
+# Global timeout for all provider requests in seconds (default: 5.0)
+CUSTOM_API_TIMEOUT=5.0
+
+# Image moderation settings
+ENABLE_IMAGE_MODERATION=true
+MAX_IMAGES_PER_MESSAGE=2
+MAX_IMAGE_FILE_SIZE=8388608
+IMAGE_MAX_DIMENSION=768
+IMAGE_JPEG_QUALITY=85
+
+# Dedicated timeout for image/Vision API calls in seconds (default: 20.0)
+CUSTOM_API_VISION_TIMEOUT=20.0
+
+# OCR production hardening settings
+OCR_MAX_DIMENSION=1280
+OCR_MAX_CONCURRENCY=2
+OCR_QUEUE_TIMEOUT=5.0
+OCR_USER_RATE_LIMIT=3
+OCR_USER_RATE_WINDOW=30.0
+
+# Optional Database Path (defaults to bot_data.db)
 DATABASE_PATH=bot_data.db
+
+# Optional Command Prefix
 COMMAND_PREFIX=!
 ```
 
@@ -80,7 +134,7 @@ When inviting the bot, grant:
 - Embed Links
 - Read Message History
 
-### 5. Start the bot
+### 5. Start the Bot
 ```bash
 python3 main.py
 ```
@@ -88,60 +142,122 @@ python3 main.py
 The bot will automatically initialize SQLite database tables on startup.
 
 ### 6. Syncing Commands (Owner Only)
-To avoid hitting Discord rate limits on every bot restart, application commands are **not** synced automatically on startup. Whenever you first set up the bot, add new commands, or update existing ones, you must manually sync the application command tree.
-
-You can run the owner prefix command either by **DMing the bot directly** or running it in a server channel:
+Application commands are **not** synced automatically on startup. Run the owner prefix command by DMing the bot or in a server channel:
 
 ```text
 !sync
 ```
 
 #### Sync Options
-- `!sync` — Syncs all slash commands globally (recommended for production deployment).
-- `!sync ~` — Syncs slash commands specifically to the current server (instant, skips Discord's global propagation delay).
-- `!sync *` — Copies global application commands to the current server and syncs.
-- `!sync ^` — Clears all commands from the current server.
-- `!sync <guild_id_1> <guild_id_2>` — Syncs specific server IDs (e.g. `!sync 1234567890 9876543210`).
+- `!sync` — Syncs all slash commands globally
+- `!sync ~` — Syncs to current server only (instant)
+- `!sync *` — Copies global commands to current server and syncs
+- `!sync ^` — Clears all commands from current server
+- `!sync <guild_id_1> <guild_id_2>` — Syncs specific server IDs
 
-## How User Profiling Works
+---
 
-When you run `/profile @member`:
-1. The bot checks SQLite for that user's recent messages (captured automatically by `on_message`).
-2. If the user hasn't talked since the bot was added or has no cached history, you'll see a channel selector dropdown. Pick a channel where they were active.
-3. The bot reads recent history in that channel until it reaches your requested message count (stopping early to avoid unnecessary API calls). All messages scanned during that pass are cached for future lookups.
-4. It sends the message sample and prior infraction history to TypeSafe AI to compute scores:
-   - **Scam / Threat**: Phishing, malicious links, wallet/crypto solicitations.
-   - **Spam / Promo**: Repetitive links, unsolicited ads, copy-paste flooding.
-   - **Noobness**: Basic questions, confusion about server rules or Discord basics.
-   - **Toxicity**: Hostility, insults, argumentative behavior.
-   - **Helpfulness**: Constructive answers, community guidance.
-5. The response includes an archetype summary and action buttons to view the exact messages sampled or scan another channel.
+## 🖼️ Local EasyOCR — Image/GIF Moderation
 
-## How False-Flag Memory Works
+When image moderation is enabled (`ENABLE_IMAGE_MODERATION=true`), the bot processes attachments, stickers, and embed images through the following pipeline:
 
-When an admin clicks **Pardon (False Flag)** in the `#mod-log` channel:
-1. The user's timeout is lifted and the offense is marked as pardoned in SQLite.
-2. The message text is stored in `moderation_feedback`.
-3. On future message evaluations in that server, recent pardoned messages are fed directly into the model's prompt as verified legitimate examples.
-4. The bot immediately learns server-specific slang, links, and jokes without retraining.
-
-## Fail-Open Architecture & Outage Monitoring
-
-To protect communities from accidental mass deletions or bot crashes during upstream API outages, the moderation engine **fails open**:
-- If a TypeSafe AI evaluation encounters a connection error, invalid API key, rate limit, or unexpected exception, the message is allowed through unmoderated rather than deleted.
-- **Outage Warning**: If evaluations fail for 3 consecutive messages in a server, the bot dispatches a one-time warning alert to the configured `#mod-log` channel, notifying administrators that automated moderation is temporarily offline.
-- **Deduplication**: Additional message failures while in the outage state log warnings internally but do not spam `#mod-log`.
-- **Recovery Notification**: Once a message evaluation succeeds after an outage, the bot resets the failure counter and posts an operational recovery notification to `#mod-log` confirming that automated moderation has resumed.
-
-## Running Tests
-
-Run the test suite with pytest:
-```bash
-python3 -m pytest -v
+```
+User sends image/GIF
+    │
+    ▼
+extract_media_from_message() downloads media from attachments/stickers/embeds
+    │
+    ▼
+SHA-256 Cache lookup → โหมดแคช (ถ้าภาพซ้ำคืนค่าทันที ไม่รัน OCR)
+    │
+    ▼
+Per-user Sliding Window Rate Limit (3 calls / 30s per user)
+    │
+    ▼
+Global Concurrency Semaphore (max 2 concurrent OCR, 5s queue timeout)
+    │
+    ▼
+4K Downscaling (ถ้า > 1280px → ย่อเหลือ 1280px รักษาสัดส่วน)
+    │
+    ▼
+EasyOCR (CPU-only, Thai + English, confidence > 0.25)
+    │
+    ▼
+OCR text sent to TypeSafe AI Text Moderation API
+    │
+    ▼
+POLITE / IMPOLITE / SEVERE_TOXIC → Tier 決定 → ลบข้อความ, ส่ง DM, โพสต์ mod-log
 ```
 
-Tests cover SQLite migrations, message caching, channel scraping logic, escalation ladders, admin view permissions, and slash commands.
+### OCR Environment Variables
 
-## License
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `OCR_MAX_DIMENSION` | `1280` | Max width/height (px) before downscaling (applies to static images and GIF canvas frames) |
+| `OCR_MAX_CONCURRENCY` | `2` | Maximum concurrent OCR workers across the entire bot |
+| `OCR_QUEUE_TIMEOUT` | `5.0` | Max seconds to wait for semaphore before skipping OCR safely |
+| `OCR_USER_RATE_LIMIT` | `3` | Max OCR calls per user within the rate window |
+| `OCR_USER_RATE_WINDOW` | `30.0` | Rate window in seconds for per-user sliding window |
+
+### DM & Mod-Log When Profanity Detected in Image
+
+**DM (Thai):**
+```
+## 🛡️ ข้อความของคุณถูกลบใน {guild.name}
+...
+**ข้อความในภาพ**: `คำด่าที่พบในภาพ`
+```
+
+**Mod-log:**
+```
+**Message Content**: `[รูปภาพ/GIF] ข้อความในภาพ: {ocr_text}`
+```
+
+---
+
+## 🔒 Security (.gitignore)
+
+This is a **public repository**. The following are **never committed**:
+
+- `.env` — contains Discord token and API keys
+- `*.db`, `*.db-journal`, `*.db-wal`, `*.db-shm` — SQLite databases
+- `.venv/`, `venv/` — virtual environments
+- `__pycache__/`, `*.pyc` — Python bytecode
+- `.pytest_cache/` — pytest cache
+
+If you accidentally tracked `.env` or database files, remove them from Git (but keep locally):
+```bash
+git rm --cached .env
+git rm --cached "*.db"
+git commit -m "chore: remove secrets and database from tracking"
+```
+
+---
+
+## 🧪 Running Tests
+
+```bash
+.venv/bin/python -m pytest tests/ -v
+```
+
+Tests cover:
+- SQLite migrations, message caching, channel scraping
+- Escalation ladders, admin view permissions, slash commands
+- EasyOCR 4K downscaling, SHA-256 cache hits, per-user rate limit, semaphore queue timeout
+- Multi-provider fallback logic
+
+---
+
+## 🛡️ Fail-Open Architecture & Outage Monitoring
+
+To protect communities from accidental mass deletions during upstream API outages, the moderation engine **fails open**:
+- If TypeSafe AI evaluation fails (connection error, invalid key, rate limit, exception), the message is **allowed through** unmoderated rather than deleted.
+- **Outage Warning**: After 3 consecutive failures in a server, a one-time warning is posted to `#mod-log`.
+- **Deduplication**: Additional failures during outage log internally without spamming `#mod-log`.
+- **Recovery Notice**: Once evaluation succeeds again, a recovery notice is posted to `#mod-log`.
+
+---
+
+## 📄 License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.

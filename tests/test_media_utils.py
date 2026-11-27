@@ -1,0 +1,308 @@
+"""Unit tests for media_utils.py - Local OCR (EasyOCR) processing."""
+
+from __future__ import annotations
+
+import io
+from unittest.mock import patch, MagicMock
+
+import pytest
+from PIL import Image
+
+from media_utils import (
+    OCR_MAX_CONCURRENCY,
+    OCR_MAX_DIMENSION,
+    OCR_USER_RATE_LIMIT,
+    OCR_USER_RATE_WINDOW,
+    _check_user_rate_limit,
+    _downscale_image_if_needed,
+    _ocr_cache,
+    _ocr_semaphore,
+    _user_rate_limits,
+    extract_media_from_message,
+    ocr_image_bytes,
+    ocr_media_bytes,
+)
+
+
+# ---------------------------------------------------------------------------
+# Helper: create test image bytes
+# ---------------------------------------------------------------------------
+
+def make_static_image_bytes(
+    width: int = 200, height: int = 200, fmt: str = "PNG", color: tuple = (255, 0, 0)
+) -> bytes:
+    img = Image.new("RGB", (width, height), color=color)
+    buf = io.BytesIO()
+    img.save(buf, format=fmt)
+    return buf.getvalue()
+
+
+@pytest.fixture(autouse=True)
+def clear_ocr_state():
+    """ล้าง OCR cache และ rate limiter state ก่อนทุกเทสต์ ป้องกันเทสต์รบกวนกัน"""
+    _ocr_cache.clear()
+    _user_rate_limits.clear()
+
+
+def make_animated_gif_bytes(frame_count: int = 5, width: int = 400, height: int = 300) -> bytes:
+    frames = []
+    for i in range(frame_count):
+        color = (i * 50 % 256, 100, 150)
+        frame = Image.new("RGB", (width, height), color=color)
+        frames.append(frame)
+    buf = io.BytesIO()
+    frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# OCR tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_ocr_image_bytes_detects_text():
+    with patch("media_utils._ocr_image_sync", return_value=[("คำด่าภาษาไทย", 0.95), ("bad word", 0.88)]):
+        result = await ocr_image_bytes(make_static_image_bytes())
+        assert "คำด่าภาษาไทย" in result
+        assert "bad word" in result
+
+
+@pytest.mark.asyncio
+async def test_ocr_image_bytes_empty_result():
+    with patch("media_utils._ocr_image_sync", return_value=[]):
+        result = await ocr_image_bytes(make_static_image_bytes())
+        assert result == ""
+
+
+@pytest.mark.asyncio
+async def test_ocr_media_bytes_gif():
+    with patch("media_utils._ocr_image_sync", return_value=[("ทดสอบ", 0.9)]):
+        result = await ocr_media_bytes(make_animated_gif_bytes(), filename="test.gif")
+        assert "ทดสอบ" in result
+
+
+@pytest.mark.asyncio
+async def test_ocr_media_bytes_size_limit():
+    large_img = make_static_image_bytes(width=3000, height=3000)
+    result = await ocr_media_bytes(large_img, filename="test.png", max_size=100)
+    assert result == ""
+
+
+# ---------------------------------------------------------------------------
+# extract_media_from_message tests
+# ---------------------------------------------------------------------------
+
+def make_mock_attachment(filename: str, url: str, size: int = 1000) -> MagicMock:
+    att = MagicMock()
+    att.filename = filename
+    att.url = url
+    att.size = size
+    return att
+
+
+def make_mock_sticker(url: str, sticker_id: int = 1) -> MagicMock:
+    sticker = MagicMock()
+    sticker.url = url
+    sticker.id = sticker_id
+    return sticker
+
+
+def make_mock_embed(image_url: str = None) -> MagicMock:
+    embed = MagicMock()
+    if image_url:
+        embed_image = MagicMock()
+        embed_image.url = image_url
+        embed.image = embed_image
+    else:
+        embed.image = None
+    embed.url = None
+    return embed
+
+
+@pytest.mark.asyncio
+async def test_extract_media_from_message_attachments_ocr():
+    mock_message = MagicMock()
+    mock_message.attachments = [make_mock_attachment("image.png", "https://example.com/image.png", size=1000)]
+    mock_message.stickers = []
+    mock_message.embeds = []
+
+    with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
+         patch("media_utils._ocr_image_sync", return_value=[("คำด่าภาษาไทย", 0.95), ("bad word", 0.88)]):
+        result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+
+    assert len(result) == 1
+    assert "คำด่าภาษาไทย" in result[0]
+    assert "bad word" in result[0]
+
+
+@pytest.mark.asyncio
+async def test_extract_media_from_message_skips_video():
+    mock_message = MagicMock()
+    mock_message.attachments = [make_mock_attachment("video.mp4", "https://example.com/video.mp4", size=1000)]
+    mock_message.stickers = []
+    mock_message.embeds = []
+    result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+    assert result == []
+
+
+@pytest.mark.asyncio
+async def test_extract_media_from_message_stickers_ocr():
+    mock_message = MagicMock()
+    mock_message.attachments = []
+    mock_message.stickers = [make_mock_sticker("https://example.com/sticker.png", sticker_id=42)]
+    mock_message.embeds = []
+
+    with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
+         patch("media_utils._ocr_image_sync", return_value=[("คำด่าภาษาไทย", 0.95)]):
+        result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+
+    assert len(result) == 1
+    assert "คำด่าภาษาไทย" in result[0]
+
+
+@pytest.mark.asyncio
+async def test_extract_media_from_message_embeds_ocr():
+    mock_message = MagicMock()
+    mock_message.attachments = []
+    mock_message.stickers = []
+    mock_message.embeds = [make_mock_embed("https://example.com/embed_image.jpg")]
+
+    with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
+         patch("media_utils._ocr_image_sync", return_value=[("คำด่าภาษาไทย", 0.95)]):
+        result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+
+    assert len(result) == 1
+    assert "คำด่าภาษาไทย" in result[0]
+
+
+@pytest.mark.asyncio
+async def test_extract_media_from_message_max_images_limit():
+    mock_message = MagicMock()
+    mock_message.attachments = [make_mock_attachment(f"img{i}.png", f"https://example.com/img{i}.png", size=1000) for i in range(5)]
+    mock_message.stickers = []
+    mock_message.embeds = []
+
+    with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
+         patch("media_utils._ocr_image_sync", return_value=[("ข้อความทดสอบ", 0.9)]):
+        result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+
+    assert len(result) == 2
+
+
+@pytest.mark.asyncio
+async def test_extract_media_from_message_no_media():
+    mock_message = MagicMock()
+    mock_message.attachments = []
+    mock_message.stickers = []
+    mock_message.embeds = []
+    result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+    assert result == []
+
+
+# ---------------------------------------------------------------------------
+# 4K Downscaling Tests
+# ---------------------------------------------------------------------------
+
+def test_downscale_image_if_needed_4k():
+    """ภาพ 4K (3840x2160) ต้องถูกย่อให้ไม่เกิน OCR_MAX_DIMENSION ทั้งกว้างและสูง"""
+    img = Image.new("RGB", (3840, 2160), color=(255, 0, 0))
+    result = _downscale_image_if_needed(img, OCR_MAX_DIMENSION)
+    assert result.size[0] <= OCR_MAX_DIMENSION
+    assert result.size[1] <= OCR_MAX_DIMENSION
+    # อัตราส่วน 16:9 → 1280x720
+    assert result.size == (1280, 720)
+
+
+def test_downscale_image_if_needed_small_not_changed():
+    """ภาพขนาดเล็กไม่ต้องย่อ คืนขนาดเดิม"""
+    img = Image.new("RGB", (100, 100), color=(255, 0, 0))
+    result = _downscale_image_if_needed(img, OCR_MAX_DIMENSION)
+    assert result.size == (100, 100)
+
+
+# ---------------------------------------------------------------------------
+# SHA-256 LRU Cache Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_ocr_cache_hit_skips_ocr():
+    """ภาพเดียวกันส่งซ้ำ → คืนค่าจากแคช ไม่เรียก EasyOCR ซ้ำ"""
+    image_bytes = make_static_image_bytes()
+    with patch("media_utils._ocr_image_sync", return_value=[("คำทดสอบ", 0.9)]) as mock_ocr:
+        result1 = await ocr_image_bytes(image_bytes, user_id=1)
+        assert "คำทดสอบ" in result1
+
+        result2 = await ocr_image_bytes(image_bytes, user_id=1)
+        assert result2 == result1
+
+    # เรียก _ocr_image_sync แค่ครั้งเดียวแม้จะส่งภาพเดียวกัน 2 ครั้ง
+    assert mock_ocr.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_ocr_cache_miss_different_image():
+    """ภาพต่างกัน → cache miss → เรียก OCR แยกกัน"""
+    image1 = make_static_image_bytes(width=100, height=100, color=(255, 0, 0))
+    image2 = make_static_image_bytes(width=200, height=200, color=(0, 255, 0))
+    with patch("media_utils._ocr_image_sync", return_value=[("text", 0.9)]):
+        result1 = await ocr_image_bytes(image1, user_id=1)
+        result2 = await ocr_image_bytes(image2, user_id=1)
+
+    assert result1 == result2  # mock คืนค่าเดียวกัน
+
+
+# ---------------------------------------------------------------------------
+# Per-User Sliding Window Rate Limiter Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_per_user_rate_limit_blocks_excess():
+    """ผู้ใช้เดียวกันส่งเกิน OCR_USER_RATE_limit ครั้ง → ครั้งถัดไปถูกบล็อก"""
+    user_id = 42
+
+    # อนุญาตได้ OCR_USER_RATE_LIMIT ครั้ง
+    for i in range(OCR_USER_RATE_LIMIT):
+        allowed = await _check_user_rate_limit(user_id)
+        assert allowed is True, f"Request {i + 1} ควรถูกอนุญาต"
+
+    # ครั้งถัดไปถูกบล็อก
+    allowed = await _check_user_rate_limit(user_id)
+    assert allowed is False, "คำขอที่เกินโควตาต้องถูกบล็อก"
+
+
+@pytest.mark.asyncio
+async def test_per_user_rate_limit_different_users_not_affected():
+    """อัตราจำกัดเป็นต่อผู้ใช้ ผู้ใช้ B ไม่ถูกกระทบแม้ผู้ใช้ A เกินโควตาแล้ว"""
+    user_a = 1
+    user_b = 2
+
+    # ผู้ใช้ A ใช้โควตาหมด
+    for _ in range(OCR_USER_RATE_LIMIT):
+        await _check_user_rate_limit(user_a)
+
+    assert await _check_user_rate_limit(user_a) is False
+    # ผู้ใช้ B ยังส่งได้ตามปกติ
+    assert await _check_user_rate_limit(user_b) is True
+
+
+# ---------------------------------------------------------------------------
+# Global Concurrency Semaphore / Queue Timeout Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_ocr_semaphore_timeout_skips_ocr():
+    """เมื่อเซมาฟอร์เต็มและรอคิวเกิน OCR_QUEUE_TIMEOUT → คืนสตริงว่าง ข้าม OCR อย่างปลอดภัย"""
+    image_bytes = make_static_image_bytes()
+
+    # ยึดเซมาฟอร์เต็มทุกสล็อต
+    for _ in range(OCR_MAX_CONCURRENCY):
+        await _ocr_semaphore.acquire()
+
+    try:
+        # เรียก OCR → ต้องรอคิวแล้ว timeout
+        result = await ocr_image_bytes(image_bytes, user_id=1)
+        assert result == "", "ควรคืนสตริงว่างเมื่อเซมาฟอร์เต็มและรอคิวเกินเวลา"
+    finally:
+        # ปลดเซมาฟอร์ทุกสล็อตที่ยึดไว้
+        for _ in range(OCR_MAX_CONCURRENCY):
+            _ocr_semaphore.release()

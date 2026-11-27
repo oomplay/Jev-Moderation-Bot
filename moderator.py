@@ -17,13 +17,18 @@ import discord
 from discord import ui
 
 from database import Database, GuildSettings, db_instance
+from media_utils import extract_media_from_message
 from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
 from container import create_container, create_container_view
 
 logger = logging.getLogger("moderator")
 
 
-def build_state_summary(message: discord.Message, recent_false_flags: Optional[List[str]] = None) -> str:
+def build_state_summary(
+    message: discord.Message,
+    recent_false_flags: Optional[List[str]] = None,
+    ocr_text: Optional[str] = None,
+) -> str:
     """Build a structured state string for TypeSafe AI evaluation."""
     now = datetime.datetime.now(datetime.timezone.utc)
     account_age_days = (now - message.author.created_at).days
@@ -47,8 +52,14 @@ def build_state_summary(message: discord.Message, recent_false_flags: Optional[L
 
     state_lines.extend([
         "\n=== MESSAGE EVALUATION TARGET ===",
-        message.content,
     ])
+
+    if ocr_text:
+        state_lines.append(f"[ข้อความที่ระบบ OCR อ่านได้จากรูปภาพ/GIF ที่ผู้ใช้ส่ง]: {ocr_text}")
+    elif message.content.strip():
+        state_lines.append(message.content)
+    else:
+        state_lines.append("[ไม่มีข้อความและไม่มีสื่อภาพประกอบ]")
 
     return "\n".join(state_lines)
 
@@ -328,10 +339,20 @@ class MessageModerator:
         client: AsyncTypeSafe,
         db: Database = db_instance,
         consecutive_failure_threshold: int = 3,
+        enable_image_moderation: bool = True,
+        max_images_per_message: int = 2,
+        max_image_file_size: int = 8_388_608,
+        image_max_dimension: int = 512,
+        image_jpeg_quality: int = 75,
     ) -> None:
         self.client = client
         self.db = db
         self.consecutive_failure_threshold = consecutive_failure_threshold
+        self.enable_image_moderation = enable_image_moderation
+        self.max_images_per_message = max_images_per_message
+        self.max_image_file_size = max_image_file_size
+        self.image_max_dimension = image_max_dimension
+        self.image_jpeg_quality = image_jpeg_quality
         self._guild_consecutive_failures: Dict[int, int] = {}
         self._guild_outage_alerted: Dict[int, bool] = {}
 
@@ -411,10 +432,40 @@ class MessageModerator:
 
     async def evaluate_message(
         self, message: discord.Message, settings: GuildSettings
-    ) -> Tuple[Optional[TypeSafeEvaluationResponse], Optional[str]]:
-        """Call TypeSafe Jev System One with dynamic in-context precedents."""
+    ) -> Tuple[Optional[TypeSafeEvaluationResponse], Optional[str], Optional[List[str]]]:
+        """Call TypeSafe Jev System One with dynamic in-context precedents.
+
+        Returns (response, state_summary, ocr_texts) where ocr_texts is a list of
+        OCR-extracted text strings from message attachments/stickers/embeds.
+        """
         recent_false_flags = await self.db.get_recent_false_flags(message.guild.id, limit=5)
-        state_summary = build_state_summary(message, recent_false_flags)
+
+        # Extract OCR text from message attachments/stickers/embeds if image moderation is enabled
+        ocr_texts: Optional[List[str]] = None
+        if self.enable_image_moderation:
+            ocr_texts = await extract_media_from_message(
+                message,
+                max_images=self.max_images_per_message,
+                timeout=5.0,
+                max_size=self.max_image_file_size,
+                user_id=message.author.id,
+            )
+
+        # Combine all OCR text into a single string
+        combined_ocr_text = ""
+        if ocr_texts:
+            combined_ocr_text = " ".join(t for t in ocr_texts if t).strip()
+
+        # Skip API call if no text content and no OCR text detected
+        if not message.content.strip() and not combined_ocr_text:
+            logger.info(
+                "Skip API call — no text and no OCR text detected for message %s in guild %s",
+                message.id,
+                message.guild.id if message.guild else "DM",
+            )
+            return None, "", []
+
+        state_summary = build_state_summary(message, recent_false_flags, ocr_text=combined_ocr_text)
 
         choice_criteria: Dict[str, Any] = {
             "LEGITIMATE": {
@@ -428,23 +479,35 @@ class MessageModerator:
 
         questions = [
             Choice(
-                id="spam_classification",
-                options=["LEGITIMATE", "SPAM", "SCAM_LINK"],
-                description="Classify if the message content is legitimate, general spam, or a dangerous scam/phishing link.",
+                id="politeness_classification",
+                options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+                description=(
+                    "Classify if the message content is polite conversation, impolite/rude speech, "
+                    "or severe toxic speech. POLITE = normal conversation or contextual joking that matches "
+                    "RECENT SERVER SAFE PRECEDENTS (previously pardoned false flags). "
+                    "IMPOLITE = impolite, sarcastic, mocking, condescending, or confrontational speech. "
+                    "SEVERE_TOXIC = strong profanity, hate speech, explicit threats, or content that incites hatred."
+                ),
                 criteria=choice_criteria,
             ),
-            # Note: High scores on requires_immediate_ban escalate the infraction to Tier 1
+            # High scores on requires_immediate_action escalate the infraction to Tier 1
             # and present an interactive 1-click ban button in #mod-log for administrator confirmation.
             # Automated bans are never unassisted; punishment decisions remain strictly administrator-governed.
             Noul(
-                id="requires_immediate_ban",
-                description="Is this an explicit malicious scam attempt that warrants immediate administrative ban review?",
+                id="requires_immediate_action",
+                description="Is this severe harassment, hate speech, or explicit threat requiring urgent moderator attention?",
             ),
         ]
 
-        target_model = settings.model_override or getattr(self.client, "model", "jev-latest")
-        response = await self.client.evaluate(state=state_summary, questions=questions, model=target_model)
-        return response, state_summary
+        target_model = settings.model_override or getattr(self.client, "model", "gpt-4o-mini")
+        if not target_model or target_model == "jev-latest":
+            target_model = getattr(self.client, "model", "gpt-4o-mini")
+        response = await self.client.evaluate(
+            state=state_summary,
+            questions=questions,
+            model=target_model,
+        )
+        return response, state_summary, ocr_texts
 
     async def handle_message(self, message: discord.Message) -> bool:
         """Process a message through the moderation pipeline.
@@ -462,7 +525,7 @@ class MessageModerator:
 
         # 3. Evaluate with TypeSafe AI inside try/except block
         try:
-            response, state_summary = await self.evaluate_message(message, settings)
+            response, state_summary, ocr_texts = await self.evaluate_message(message, settings)
         except Exception as exc:
             logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
             await self._handle_evaluation_failure(guild, settings, exc)
@@ -471,30 +534,53 @@ class MessageModerator:
         if not response:
             return False
 
+        # Allow messages with no text but with OCR text to proceed through moderation
+        has_text = bool(message.content and message.content.strip())
+        has_ocr_text = bool(ocr_texts and any(t.strip() for t in ocr_texts))
+        if not has_text and not has_ocr_text:
+            return False
+
         # 4. Handle recovery notice if service was previously in an outage state
         await self._handle_evaluation_success(guild, settings)
 
         # 4. Extract classification results
-        spam_result = response.questions.get("spam_classification")
-        ban_result = response.questions.get("requires_immediate_ban")
+        politeness_result = response.questions.get("politeness_classification")
+        action_result = response.questions.get("requires_immediate_action")
 
-        if not spam_result:
+        if not politeness_result:
             return False
 
-        choice = spam_result.choice or "LEGITIMATE"
-        confidence = spam_result.confidence
-        noul = getattr(ban_result, "noul", 0.0) if ban_result else 0.0
+        choice = politeness_result.choice or "POLITE"
+        confidence = politeness_result.confidence
+        noul = getattr(action_result, "noul", 0.0) if action_result else 0.0
 
         # Calculate combined threat probability from probabilities dictionary
-        probs = getattr(spam_result, "probabilities", {}) or {}
-        if probs and ("SPAM" in probs or "SCAM_LINK" in probs):
-            threat_prob = float(probs.get("SPAM", 0.0) + probs.get("SCAM_LINK", 0.0))
+        probs = getattr(politeness_result, "probabilities", {}) or {}
+        if probs and ("IMPOLITE" in probs or "SEVERE_TOXIC" in probs):
+            threat_prob = float(probs.get("IMPOLITE", 0.0) + probs.get("SEVERE_TOXIC", 0.0))
         else:
-            threat_prob = confidence if choice in ["SPAM", "SCAM_LINK"] else 0.0
+            threat_prob = confidence if choice in ["IMPOLITE", "SEVERE_TOXIC"] else 0.0
 
         # Tier Decision Logic: use threat_prob for sensitivity thresholds
-        is_tier1 = (threat_prob >= settings.tier1_threshold and choice in ["SPAM", "SCAM_LINK"]) or (noul >= settings.tier1_threshold)
-        is_tier2 = (settings.tier2_threshold <= threat_prob < settings.tier1_threshold and choice in ["SPAM", "SCAM_LINK"]) and not is_tier1
+        is_tier1 = (threat_prob >= settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) or (noul >= settings.tier1_threshold)
+        is_tier2 = (settings.tier2_threshold <= threat_prob < settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) and not is_tier1
+
+        # Log AI decision for terminal visibility
+        ocr_count = sum(1 for t in (ocr_texts or []) if t.strip())
+        tier_label = "Tier 1 (High Threat)" if is_tier1 else ("Tier 2 (Medium Threat)" if is_tier2 else "Tier 3 (Allowed)")
+        logger.info(
+            "AI Decision | Guild: %s | Channel: #%s | User: %s (%s) | OCR Texts: %d | Choice: %s | Confidence: %.2f | Threat: %.2f | Noul: %.2f | Result: %s",
+            guild.id,
+            getattr(message.channel, "name", "unknown"),
+            message.author.id,
+            message.author.name,
+            ocr_count,
+            choice,
+            confidence,
+            threat_prob,
+            noul,
+            tier_label,
+        )
 
         # Tier 3 — Low Confidence / Legitimate: Allow through
         if not is_tier1 and not is_tier2:
@@ -519,41 +605,49 @@ class MessageModerator:
         if current_offense_num == 1:
             action_taken = "WARN_1_DM"
             warning_headline = (
-                "⚠️ **First Warning**: Your message was flagged by automated moderation for spam/scam and removed.\n"
-                "Please review the server rules. Continued infractions will result in temporary timeouts and bans."
+                "⚠️ **คำเตือนครั้งที่ 1**: ข้อความของคุณถูกลบโดยระบบกลั่นกรองอัตโนมัติ เนื่องจากพบคำพูดไม่สุภาพหรือก้าวร้าว\n"
+                "โปรดทบทวนกฎของเซิร์ฟเวอร์ การกระทำผิดซ้ำจะส่งผลให้ถูกพักแชทชั่วคราวและแบนจากเซิร์ฟเวอร์"
             )
         elif current_offense_num == 2:
             action_taken = "WARN_2_DM"
             warning_headline = (
-                "⚠️ **Final Warning**: This is your **2nd moderation infraction** in this server.\n"
-                "Any subsequent violations will result in immediate timeouts."
+                "⚠️ **คำเตือนครั้งที่ 2 (คำเตือนสุดท้าย)**: นี่เป็นการกระทำผิดครั้งที่ **2** ของคุณในเซิร์ฟเวอร์นี้\n"
+                "การกระทำผิดครั้งต่อไปจะส่งผลให้ถูกพักแชททันที"
             )
         elif current_offense_num == 3:
             timeout_minutes = settings.first_timeout_minutes
             action_taken = f"TIMEOUT_{timeout_minutes}M"
             warning_headline = (
-                f"⏱️ **Timeout Applied (3rd Infraction)**: You have been placed on a **{timeout_minutes}-minute timeout**.\n"
-                "Further violations will trigger longer timeouts or a permanent server ban."
+                f"⏱️ **ถูกพักแชทชั่วคราว (การกระทำผิดครั้งที่ 3)**: คุณถูกพักแชทเป็นเวลา **{timeout_minutes} นาที**\n"
+                "การกระทำผิดครั้งต่อไปจะส่งผลให้ถูกพักแชทนานขึ้น หรือถูกแบนถาวรจากเซิร์ฟเวอร์"
             )
         else:
             timeout_minutes = settings.subsequent_timeout_minutes
             action_taken = f"TIMEOUT_{timeout_minutes}M"
             warning_headline = (
-                f"⏱️ **Extended Timeout Applied ({current_offense_num}th Infraction)**: You have been placed on a **{timeout_minutes}-minute timeout**.\n"
-                "Please contact a server administrator if you believe this was an error."
+                f"⏱️ **พักแชทเพิ่มเติม (การกระทำผิดครั้งที่ {current_offense_num})**: คุณถูกพักแชทเป็นเวลา **{timeout_minutes} นาที**\n"
+                "หากคุณคิดว่าเกิดจากความผิดพลาด โปรดติดต่อผู้ดูแลระบบเซิร์ฟเวอร์"
             )
 
+        tier_label_thai = "ระดับสูง (ภัยคุกคามมาก)" if is_tier1 else "ระดับกลาง (ภัยคุกคามปานกลาง)"
+        if has_text:
+            content_preview = message.content[:200]
+        elif has_ocr_text and ocr_texts:
+            combined_ocr = " ".join(t for t in ocr_texts if t.strip())
+            content_preview = f"[รูปภาพ/GIF] ข้อความในภาพ: {combined_ocr[:200]}"
+        else:
+            content_preview = "[ไม่มีข้อความ]"
         dm_body = (
-            f"## 🛡️ Message Removed in {guild.name}\n"
+            f"## 🛡️ ข้อความของคุณถูกลบใน {guild.name}\n"
             f"{warning_headline}\n\n"
-            f"• **Violation Category**: `{choice}`\n"
-            f"• **Detection Severity**: {tier_label}\n\n"
-            f"**Removed Message**:\n```{message.content[:200]}```"
+            f"• **หมวดหมู่การละเมิด**: `{choice}`\n"
+            f"• **ระดับความรุนแรง**: {tier_label_thai}\n\n"
+            f"**ข้อความที่ถูกลบ**:\n```{content_preview}```"
         )
         dm_container = create_container(
             body=dm_body,
             accent_color=accent_color,
-            footer_text=f"Server: {guild.name} • Offense #{current_offense_num}",
+            footer_text=f"เซิร์ฟเวอร์: {guild.name} • การละเมิดครั้งที่ {current_offense_num}",
         )
 
         # Apply timeout if applicable (written to Server Audit Log)
@@ -593,7 +687,13 @@ class MessageModerator:
                 perms = mod_channel.permissions_for(bot_member)
                 if perms.view_channel and perms.send_messages:
                     dm_status_str = "Delivered ✅" if dm_delivered else "Undelivered (DMs Closed) ❌"
-                    clean_content = message.content.replace("```", "")[:500]
+                    if has_text:
+                        clean_content = message.content.replace("```", "")[:500]
+                    elif has_ocr_text and ocr_texts:
+                        combined_ocr = " ".join(t for t in ocr_texts if t.strip())
+                        clean_content = f"[รูปภาพ/GIF] ข้อความในภาพ: {combined_ocr[:500]}"
+                    else:
+                        clean_content = "[ไม่มีข้อความ]"
                     alert_body = (
                         f"## 🛡️ TypeSafe Moderation Alert — {tier_label}\n"
                         f"• **User**: {message.author.mention} (`{message.author.id}`)\n"

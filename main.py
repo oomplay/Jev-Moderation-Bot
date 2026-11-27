@@ -19,11 +19,12 @@ from discord import app_commands
 from discord.ext import commands
 
 import config
+from config import get_providers
 from database import db_instance
 from moderator import MessageModerator
 from profiler import evaluate_user_profile
 from profile_views import ChannelSelectFallbackView, ProfileReportView, scrape_channel_history
-from typesafe import AsyncTypeSafe
+from typesafe import AsyncTypeSafe, ProviderConfig
 from container import create_container, create_container_view
 
 # Configure logging
@@ -58,8 +59,32 @@ class JevModerationBot(commands.Bot):
 
 
 bot = JevModerationBot()
-typesafe_client = AsyncTypeSafe(api_key=config.TYPESAFE_API_KEY)
-moderator = MessageModerator(client=typesafe_client, db=db_instance)
+_providers = [
+    ProviderConfig(
+        name=p.name,
+        base_url=p.base_url,
+        api_key=p.api_key,
+        model=p.model,
+        timeout=p.timeout,
+    )
+    for p in get_providers()
+] or None
+typesafe_client = AsyncTypeSafe(
+    api_key=config.CUSTOM_API_KEY,
+    base_url=config.CUSTOM_API_BASE_URL,
+    model=config.CUSTOM_API_MODEL,
+    timeout=config.CUSTOM_API_TIMEOUT,
+    providers=_providers,
+)
+moderator = MessageModerator(
+    client=typesafe_client,
+    db=db_instance,
+    enable_image_moderation=config.ENABLE_IMAGE_MODERATION,
+    max_images_per_message=config.MAX_IMAGES_PER_MESSAGE,
+    max_image_file_size=config.MAX_IMAGE_FILE_SIZE,
+    image_max_dimension=config.IMAGE_MAX_DIMENSION,
+    image_jpeg_quality=config.IMAGE_JPEG_QUALITY,
+)
 
 
 @bot.event
@@ -405,7 +430,7 @@ async def mod_config(interaction: discord.Interaction) -> None:
         f"### ⏱️ Timeout Escalation\n"
         f"• **1st Timeout Duration**: `{settings.first_timeout_minutes}` mins (3rd Offense)\n"
         f"• **Subsequent Timeout**: `{settings.subsequent_timeout_minutes}` mins (4th+ Offenses)\n"
-        f"• **Model Override**: `{settings.model_override or 'Default (jev-latest)'}`\n\n"
+        f"• **Model Override**: `{settings.model_override or typesafe_client.model}`\n\n"
         f"### 🧠 Jev AI In-Context Memory\n"
         f"**{len(recent_flags)}** active safe precedent(s) currently guiding Jev evaluations in this server."
     )
@@ -486,12 +511,15 @@ async def profile_user(
         return
 
     # 4. Generate AI profile
+    profile_model = settings.model_override
+    if not profile_model or profile_model == "jev-latest":
+        profile_model = typesafe_client.model
     profile = await evaluate_user_profile(
         client=typesafe_client,
         member=user,
         messages=messages,
         prior_offenses=prior_offenses,
-        model=settings.model_override,
+        model=profile_model,
     )
 
     report_view = ProfileReportView(
@@ -536,6 +564,9 @@ async def profile_user_context(interaction: discord.Interaction, user: discord.M
     guild_id = interaction.guild.id
     settings = await db_instance.get_guild_settings(guild_id)
     prior_offenses = await db_instance.get_user_offenses(guild_id, user.id, limit=10)
+    profile_model = settings.model_override
+    if not profile_model or profile_model == "jev-latest":
+        profile_model = typesafe_client.model
     messages = await db_instance.get_user_recent_messages(guild_id, user.id, limit=25)
 
     if not messages:
@@ -559,7 +590,7 @@ async def profile_user_context(interaction: discord.Interaction, user: discord.M
         member=user,
         messages=messages,
         prior_offenses=prior_offenses,
-        model=settings.model_override,
+        model=profile_model,
     )
 
     report_view = ProfileReportView(

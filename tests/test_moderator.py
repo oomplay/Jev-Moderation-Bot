@@ -99,11 +99,11 @@ def make_typesafe_response(
     choice_data: dict[str, Any] = {"choice": choice, "confidence": confidence}
     if probabilities is not None:
         choice_data["probabilities"] = probabilities
-    q_spam = QuestionResult("spam_classification", "choice", choice_data)
-    q_ban = QuestionResult("requires_immediate_ban", "noul", {"noul": noul})
+    q_politeness = QuestionResult("politeness_classification", "choice", choice_data)
+    q_action = QuestionResult("requires_immediate_action", "noul", {"noul": noul})
     return TypeSafeEvaluationResponse(
-        model="jev-latest",
-        questions={"spam_classification": q_spam, "requires_immediate_ban": q_ban},
+        model="gpt-4o-mini",
+        questions={"politeness_classification": q_politeness, "requires_immediate_action": q_action},
     )
 
 
@@ -121,6 +121,24 @@ def test_build_state_summary():
     assert "Channel: #general (ID: 300)" in summary
     assert "twitch.tv/mychannel" in summary
     assert "Click http://free-nitro.ru right now!" in summary
+
+
+def test_build_state_summary_with_images_and_no_text():
+    """Test that build_state_summary adds guidance text when message has images but no text."""
+    msg = make_mock_message(content="", account_days=20)
+    summary = build_state_summary(msg, recent_false_flags=[], ocr_text="คำด่าจากรูปภาพ")
+
+    assert "MESSAGE EVALUATION TARGET" in summary
+    assert "คำด่าจากรูปภาพ" in summary
+
+
+def test_build_state_summary_with_text_and_images():
+    """Test that build_state_summary includes both text and image guidance when both present."""
+    msg = make_mock_message(content="ดูมีมนี้สิ", account_days=20)
+    summary = build_state_summary(msg, recent_false_flags=[], ocr_text="คำด่าจากรูปภาพ")
+
+    assert "คำด่าจากรูปภาพ" in summary
+    assert "MESSAGE EVALUATION TARGET" in summary
 
 
 @pytest.mark.asyncio
@@ -166,7 +184,7 @@ async def test_tier3_legitimate_message_allowed(db: Database):
     moderator = MessageModerator(client=client, db=db)
 
     msg = make_mock_message(content="What time is the team meeting?")
-    client.evaluate = AsyncMock(return_value=make_typesafe_response("LEGITIMATE", 0.99, 0.01))
+    client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
 
     was_moderated = await moderator.handle_message(msg)
     assert was_moderated is False
@@ -200,7 +218,7 @@ async def test_4_stage_progressive_escalation(db: Database):
     # -----------------------------------------------------------------------
     msg1 = make_mock_message(guild_id=guild_id, author_id=author_id, content="steam giftcard free http://scam.link")
     msg1.guild.get_channel = MagicMock(return_value=mod_channel)
-    client.evaluate = AsyncMock(return_value=make_typesafe_response("SCAM_LINK", 0.98, 0.97))
+    client.evaluate = AsyncMock(return_value=make_typesafe_response("IMPOLITE", 0.98, 0.97))
 
     res1 = await moderator.handle_message(msg1)
     assert res1 is True
@@ -217,7 +235,7 @@ async def test_4_stage_progressive_escalation(db: Database):
     # -----------------------------------------------------------------------
     msg2 = make_mock_message(guild_id=guild_id, author_id=author_id, content="another scam link http://fake.com")
     msg2.guild.get_channel = MagicMock(return_value=mod_channel)
-    client.evaluate = AsyncMock(return_value=make_typesafe_response("SCAM_LINK", 0.98, 0.97))
+    client.evaluate = AsyncMock(return_value=make_typesafe_response("IMPOLITE", 0.98, 0.97))
 
     res2 = await moderator.handle_message(msg2)
     assert res2 is True
@@ -231,7 +249,7 @@ async def test_4_stage_progressive_escalation(db: Database):
     # -----------------------------------------------------------------------
     msg3 = make_mock_message(guild_id=guild_id, author_id=author_id, content="third scam message http://bad.com")
     msg3.guild.get_channel = MagicMock(return_value=mod_channel)
-    client.evaluate = AsyncMock(return_value=make_typesafe_response("SCAM_LINK", 0.99, 0.98))
+    client.evaluate = AsyncMock(return_value=make_typesafe_response("IMPOLITE", 0.99, 0.98))
 
     res3 = await moderator.handle_message(msg3)
     assert res3 is True
@@ -244,7 +262,7 @@ async def test_4_stage_progressive_escalation(db: Database):
     # -----------------------------------------------------------------------
     msg4 = make_mock_message(guild_id=guild_id, author_id=author_id, content="fourth scam message http://worst.com")
     msg4.guild.get_channel = MagicMock(return_value=mod_channel)
-    client.evaluate = AsyncMock(return_value=make_typesafe_response("SCAM_LINK", 0.99, 0.98))
+    client.evaluate = AsyncMock(return_value=make_typesafe_response("IMPOLITE", 0.99, 0.98))
 
     res4 = await moderator.handle_message(msg4)
     assert res4 is True
@@ -332,7 +350,7 @@ async def test_outage_recovery_notice_sent_on_success(db: Database):
     assert mod_channel.send.call_count == 1
 
     # Now API recovers and returns legitimate message response
-    client.evaluate = AsyncMock(return_value=make_typesafe_response("LEGITIMATE", 0.99, 0.0))
+    client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.0))
     recov_msg = make_mock_message(guild_id=guild_id, content="Normal chat after recovery")
     recov_msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
@@ -360,9 +378,9 @@ async def test_tier1_triggered_by_split_spam_scam_probabilities(db: Database):
 
     # Peakedness is only 0.55 (well below default 0.95 tier 1 threshold),
     # but combined threat probability is 0.50 + 0.46 = 0.96 (>= 0.95)!
-    probs = {"SPAM": 0.50, "SCAM_LINK": 0.46, "LEGITIMATE": 0.04}
+    probs = {"POLITE": 0.04, "IMPOLITE": 0.50, "SEVERE_TOXIC": 0.46}
     client.evaluate = AsyncMock(
-        return_value=make_typesafe_response("SPAM", confidence=0.55, noul=0.01, probabilities=probs)
+        return_value=make_typesafe_response("IMPOLITE", confidence=0.55, noul=0.01, probabilities=probs)
     )
 
     was_moderated = await moderator.handle_message(msg)
@@ -385,9 +403,9 @@ async def test_tier2_triggered_by_moderate_threat_probability(db: Database):
     msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="Moderate spam message")
 
     # Threat probability is 0.75 + 0.05 = 0.80 (>= 0.70 and < 0.95)
-    probs = {"SPAM": 0.75, "SCAM_LINK": 0.05, "LEGITIMATE": 0.20}
+    probs = {"POLITE": 0.20, "IMPOLITE": 0.75, "SEVERE_TOXIC": 0.05}
     client.evaluate = AsyncMock(
-        return_value=make_typesafe_response("SPAM", confidence=0.60, noul=0.01, probabilities=probs)
+        return_value=make_typesafe_response("IMPOLITE", confidence=0.60, noul=0.01, probabilities=probs)
     )
 
     was_moderated = await moderator.handle_message(msg)
@@ -408,7 +426,7 @@ async def test_legitimate_with_low_threat_probability_allowed(db: Database):
 
     probs = {"LEGITIMATE": 0.95, "SPAM": 0.05, "SCAM_LINK": 0.00}
     client.evaluate = AsyncMock(
-        return_value=make_typesafe_response("LEGITIMATE", confidence=0.95, noul=0.01, probabilities=probs)
+        return_value=make_typesafe_response("POLITE", confidence=0.95, noul=0.01, probabilities=probs)
     )
 
     was_moderated = await moderator.handle_message(msg)
@@ -461,7 +479,7 @@ async def test_pardon_confirm_view_execution(db: Database):
         channel_id=300,
         message_content="harmless link https://github.com/myproject",
         state_summary="context",
-        classification="SCAM_LINK",
+        classification="IMPOLITE",
         confidence=0.96,
         noul=0.95,
         action_taken="TIMEOUT_10M",
@@ -521,7 +539,7 @@ async def test_ban_confirm_view_execution(db: Database):
         channel_id=300,
         message_content="wallet drainer link",
         state_summary="context",
-        classification="SCAM_LINK",
+        classification="IMPOLITE",
         confidence=0.99,
         noul=0.99,
         action_taken="TIMEOUT_10M",

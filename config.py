@@ -6,7 +6,9 @@ Loads environment variables from .env via python-dotenv.
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
+from typing import List, Optional
 from dotenv import load_dotenv
 
 # Load .env if present
@@ -16,6 +18,97 @@ if env_path.exists():
 
 DISCORD_TOKEN: str = os.environ.get("DISCORD_TOKEN", "")
 TYPESAFE_API_KEY: str = os.environ.get("TYPESAFE_API_KEY", "")
+CUSTOM_API_BASE_URL: str = os.environ.get("CUSTOM_API_BASE_URL", "https://api.openai.com/v1")
+CUSTOM_API_KEY: str = os.environ.get("CUSTOM_API_KEY", "") or os.environ.get("TYPESAFE_API_KEY", "")
+CUSTOM_API_MODEL: str = os.environ.get("CUSTOM_API_MODEL", "gpt-4o-mini")
+
+# Multi-provider fallback: provider 2 and 3
+CUSTOM_API_2_BASE_URL: str = os.environ.get("CUSTOM_API_2_BASE_URL", "")
+CUSTOM_API_2_KEY: str = os.environ.get("CUSTOM_API_2_KEY", "")
+CUSTOM_API_2_MODEL: str = os.environ.get("CUSTOM_API_2_MODEL", "")
+
+CUSTOM_API_3_BASE_URL: str = os.environ.get("CUSTOM_API_3_BASE_URL", "")
+CUSTOM_API_3_KEY: str = os.environ.get("CUSTOM_API_3_KEY", "")
+CUSTOM_API_3_MODEL: str = os.environ.get("CUSTOM_API_3_MODEL", "")
+
+# Global timeout for all provider requests (seconds)
+CUSTOM_API_TIMEOUT: float = float(os.environ.get("CUSTOM_API_TIMEOUT", "5.0"))
+
+# Image moderation settings
+ENABLE_IMAGE_MODERATION: bool = os.environ.get("ENABLE_IMAGE_MODERATION", "true").lower() == "true"
+MAX_IMAGES_PER_MESSAGE: int = int(os.environ.get("MAX_IMAGES_PER_MESSAGE", "2"))
+MAX_IMAGE_FILE_SIZE: int = int(os.environ.get("MAX_IMAGE_FILE_SIZE", "8388608"))  # 8 MB
+IMAGE_MAX_DIMENSION: int = int(os.environ.get("IMAGE_MAX_DIMENSION", "768"))
+IMAGE_JPEG_QUALITY: int = int(os.environ.get("IMAGE_JPEG_QUALITY", "85"))
+
+# Dedicated timeout for image/Vision API calls (seconds)
+CUSTOM_API_VISION_TIMEOUT: float = float(os.environ.get("CUSTOM_API_VISION_TIMEOUT", "20.0"))
+
+# OCR production hardening settings
+OCR_MAX_DIMENSION: int = int(os.environ.get("OCR_MAX_DIMENSION", "1280"))
+OCR_MAX_CONCURRENCY: int = int(os.environ.get("OCR_MAX_CONCURRENCY", "2"))
+OCR_QUEUE_TIMEOUT: float = float(os.environ.get("OCR_QUEUE_TIMEOUT", "5.0"))
+OCR_USER_RATE_LIMIT: int = int(os.environ.get("OCR_USER_RATE_LIMIT", "3"))
+OCR_USER_RATE_WINDOW: float = float(os.environ.get("OCR_USER_RATE_WINDOW", "30.0"))
+
 DATABASE_PATH: str = os.environ.get("DATABASE_PATH", "bot_data.db")
 COMMAND_PREFIX: str = os.environ.get("COMMAND_PREFIX", "!")
 CONTAINER_FOOTER: str = os.environ.get("CONTAINER_FOOTER", "Built by [@brainstormity](https://x.com/brainstormity)")
+
+
+@dataclass
+class ProviderConfig:
+    """Configuration for a single OpenAI-compatible API provider."""
+
+    name: str
+    base_url: str
+    api_key: str
+    model: str
+    timeout: float
+
+
+def get_providers() -> List[ProviderConfig]:
+    """Collect all configured providers that have both BASE_URL and MODEL set.
+
+    Returns providers in priority order: primary, provider 2, provider 3.
+    Only providers with non-empty base_url and model are included.
+    """
+    providers: List[ProviderConfig] = []
+
+    # Primary provider
+    if CUSTOM_API_BASE_URL and CUSTOM_API_MODEL:
+        providers.append(
+            ProviderConfig(
+                name="primary",
+                base_url=CUSTOM_API_BASE_URL.rstrip("/"),
+                api_key=CUSTOM_API_KEY,
+                model=CUSTOM_API_MODEL,
+                timeout=CUSTOM_API_TIMEOUT,
+            )
+        )
+
+    # Provider 2 (fallback)
+    if CUSTOM_API_2_BASE_URL and CUSTOM_API_2_MODEL:
+        providers.append(
+            ProviderConfig(
+                name="provider_2",
+                base_url=CUSTOM_API_2_BASE_URL.rstrip("/"),
+                api_key=CUSTOM_API_2_KEY,
+                model=CUSTOM_API_2_MODEL,
+                timeout=CUSTOM_API_TIMEOUT,
+            )
+        )
+
+    # Provider 3 (fallback)
+    if CUSTOM_API_3_BASE_URL and CUSTOM_API_3_MODEL:
+        providers.append(
+            ProviderConfig(
+                name="provider_3",
+                base_url=CUSTOM_API_3_BASE_URL.rstrip("/"),
+                api_key=CUSTOM_API_3_KEY,
+                model=CUSTOM_API_3_MODEL,
+                timeout=CUSTOM_API_TIMEOUT,
+            )
+        )
+
+    return providers
