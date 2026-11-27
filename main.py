@@ -19,7 +19,7 @@ from discord import app_commands
 from discord.ext import commands
 
 import config
-from config import get_providers
+from config import ENABLE_PROFILER, get_providers
 from database import db_instance
 from moderator import MessageModerator
 from profiler import evaluate_user_profile
@@ -519,7 +519,16 @@ async def profile_user(
         )
         return
 
-    # 4. Generate AI profile
+    # 4. Generate AI profile (respect ENABLE_PROFILER switch to save API cost)
+    if not ENABLE_PROFILER:
+        await interaction.followup.send(
+            "ℹ️ **ระบบ Profiler ปิดอยู่** (`ENABLE_PROFILER=false`) — "
+            "ไม่สามารถเรียก AI สร้างโปรไฟล์ผู้ใช้ได้ในขณะนี้ "
+            "หากต้องการเปิดใช้งาน โปรดตั้ง `ENABLE_PROFILER=true` ใน `.env` แล้วรีสตาร์ทบอท",
+            ephemeral=True,
+        )
+        return
+
     profile_model = settings.model_override
     if not profile_model or profile_model == "jev-latest":
         profile_model = typesafe_client.model
@@ -590,6 +599,15 @@ async def profile_user_context(interaction: discord.Interaction, user: discord.M
             f"ℹ️ **No cached messages found for {user.mention}** in local database.\n"
             f"Please select a channel below to fetch their history:",
             view=fallback_view,
+            ephemeral=True,
+        )
+        return
+
+    if not ENABLE_PROFILER:
+        await interaction.followup.send(
+            "ℹ️ **ระบบ Profiler ปิดอยู่** (`ENABLE_PROFILER=false`) — "
+            "ไม่สามารถเรียก AI สร้างโปรไฟล์ผู้ใช้ได้ในขณะนี้ "
+            "หากต้องการเปิดใช้งาน โปรดตั้ง `ENABLE_PROFILER=true` ใน `.env` แล้วรีสตาร์ทบอท",
             ephemeral=True,
         )
         return

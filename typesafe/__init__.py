@@ -3,11 +3,15 @@
 Provides AsyncTypeSafe, Choice, and Noul classes designed for asynchronous
 evaluation against OpenAI-compatible Chat Completions API (such as custom moderation endpoints).
 
-Supports fallback across up to 3 providers with in-memory cooldown tracking.
+Supports fallback across up to 3 providers with in-memory cooldown tracking,
+Strict Global Circuit Breaker (zero HTTP calls when all providers on cooldown),
+connection pooling via shared httpx.AsyncClient, and concurrency guard via
+asyncio.Semaphore(3).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -21,6 +25,16 @@ import httpx
 import config
 
 logger = logging.getLogger("typesafe")
+
+# ---------------------------------------------------------------------------
+# Global Circuit Breaker & Concurrency Guard (shared across all instances)
+# ---------------------------------------------------------------------------
+# Semaphore(3) — ป้องกันคนพิมพ์รัวแล้วทุกข้อความแห่ยิงเข้าค่ายที่กำลังช้าพร้อมกัน
+_api_semaphore = asyncio.Semaphore(3)
+
+# Shared cooldown state across all instances (global circuit breaker)
+_global_provider_cooldown_until: "Dict[str, float]" = {}
+_global_cooldown_lock = asyncio.Lock()
 
 
 class TypeSafeError(Exception):
@@ -122,7 +136,6 @@ class Noul:
 @dataclass
 class ProviderConfig:
     """Configuration for a single OpenAI-compatible API provider (for multi-provider fallback)."""
-
     name: str
     base_url: str
     api_key: str
@@ -143,17 +156,14 @@ class QuestionResult:
         self.type = question_type
         self.raw_data = dict(raw_data)
 
-        # Choice attributes
         self.choice: Optional[str] = raw_data.get("choice")
         self.confidence: float = float(raw_data.get("confidence", 0.0))
         self.probabilities: Dict[str, float] = {
             k: float(v) for k, v in raw_data.get("probabilities", {}).items()
         }
 
-        # Noul attributes
         self.noul: float = float(raw_data.get("noul", 0.0))
 
-        # If it's a Noul question and confidence isn't set, assign noul probability
         if self.type == "noul" and "confidence" not in raw_data:
             self.confidence = self.noul
 
@@ -186,7 +196,7 @@ class TypeSafeEvaluationResponse:
     ) -> None:
         self.model = model
         self.questions = questions
-        self.answers = questions  # Alias for compatibility
+        self.answers = questions
         self.usage = usage or {}
 
     @property
@@ -210,13 +220,11 @@ class TypeSafeEvaluationResponse:
 class AsyncTypeSafe:
     """Asynchronous client for interacting with OpenAI-compatible Chat Completions API.
 
-    Supports multi-provider fallback: if the primary provider fails with a
-    retryable error (timeout, connection error, HTTP 429, HTTP 5xx, or JSON
-    parse failure), the client automatically tries the next configured provider.
+    Supports multi-provider fallback, Strict Global Circuit Breaker (zero HTTP
+    calls when all providers on cooldown), connection pooling, max_attempts limit,
+    and concurrency guard via global Semaphore(3).
     """
 
-    # Providers that return 429 or 5xx are cooled down for this many seconds
-    # unless a Retry-After header specifies a longer duration.
     DEFAULT_COOLDOWN_SECONDS = 60.0
 
     def __init__(
@@ -227,17 +235,16 @@ class AsyncTypeSafe:
         timeout: float = 10.0,
         providers: Optional[List[ProviderConfig]] = None,
     ) -> None:
-        # Backward-compatible single-provider fields
         self.api_key = api_key or os.environ.get("CUSTOM_API_KEY", "") or os.environ.get("TYPESAFE_API_KEY", "")
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
 
-        # Multi-provider fallback list
+        self._max_attempts = config.CUSTOM_API_MAX_ATTEMPTS
+
         if providers is not None:
             self.providers: List[ProviderConfig] = providers
         else:
-            # Build a single-provider list from legacy parameters for backward compatibility
             self.providers = [
                 ProviderConfig(
                     name="primary",
@@ -248,11 +255,33 @@ class AsyncTypeSafe:
                 )
             ]
 
-        # In-memory cooldown tracking: provider name -> timestamp when cooldown expires
-        self._provider_cooldown_until: Dict[str, float] = {}
+        self._provider_cooldown_until: Dict[str, float] = _global_provider_cooldown_until
+        self._client: Optional[httpx.AsyncClient] = None
 
     # ------------------------------------------------------------------
-    # Cooldown helpers
+    # Client lifecycle (connection pooling)
+    # ------------------------------------------------------------------
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        """Return a reusable httpx.AsyncClient (lazy init, connection pooling)."""
+        if self._client is None or self._client.is_closed:
+            timeout = httpx.Timeout(
+                connect=config.CUSTOM_API_CONNECT_TIMEOUT,
+                read=self.timeout,
+                write=5.0,
+                pool=5.0,
+            )
+            self._client = httpx.AsyncClient(timeout=timeout)
+        return self._client
+
+    async def close(self) -> None:
+        """Close the shared httpx client (call on bot shutdown)."""
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+            self._client = None
+
+    # ------------------------------------------------------------------
+    # Cooldown helpers (global circuit breaker)
     # ------------------------------------------------------------------
 
     def _is_provider_cooled_down(self, provider: ProviderConfig) -> bool:
@@ -263,7 +292,10 @@ class AsyncTypeSafe:
     def _put_provider_on_cooldown(
         self, provider: ProviderConfig, retry_after_seconds: Optional[float] = None
     ) -> None:
-        """Mark a provider as cooled down for retry_after_seconds (or default 60s)."""
+        """Mark a provider as cooled down for retry_after_seconds (or default 60s).
+
+        Uses shared global state so all AsyncTypeSafe instances see the same cooldown.
+        """
         cooldown_seconds = retry_after_seconds if retry_after_seconds is not None else self.DEFAULT_COOLDOWN_SECONDS
         self._provider_cooldown_until[provider.name] = time.monotonic() + cooldown_seconds
         logger.warning(
@@ -274,7 +306,10 @@ class AsyncTypeSafe:
         )
 
     def _all_providers_on_cooldown(self) -> bool:
-        """Return True if every configured provider is currently in cooldown."""
+        """Return True if every configured provider is currently in cooldown.
+
+        When True, the circuit breaker is OPEN — no HTTP request will be made.
+        """
         if not self.providers:
             return True
         return all(not self._is_provider_cooled_down(p) for p in self.providers)
@@ -285,25 +320,23 @@ class AsyncTypeSafe:
         """Find the next provider not in cooldown, starting from start_index.
 
         Returns (index, provider, last_exception) or None if all are on cooldown.
-        If all are on cooldown, we still return the first provider so the caller
-        can attempt it (fail-open behavior).
+        Never returns a cooled-down provider — if all are cooled down, returns None
+        so the caller can short-circuit (fail-open without HTTP request).
         """
         n = len(self.providers)
         if n == 0:
             return None
 
-        # Try to find a non-cooled provider starting from start_index
         for offset in range(n):
             idx = (start_index + offset) % n
             provider = self.providers[idx]
             if self._is_provider_cooled_down(provider):
                 return idx, provider, last_exception
 
-        # All providers are on cooldown — attempt the first one anyway (fail-open)
-        return 0, self.providers[0], last_exception
+        return None
 
     # ------------------------------------------------------------------
-    # Core evaluate with multi-provider fallback
+    # Core evaluate with multi-provider fallback + Circuit Breaker
     # ------------------------------------------------------------------
 
     async def evaluate(
@@ -314,10 +347,12 @@ class AsyncTypeSafe:
     ) -> TypeSafeEvaluationResponse:
         """Evaluate a state string or structured object against a list of questions.
 
-        Tries providers in order. On retryable errors (timeout, connection error,
-        HTTP 429, HTTP 5xx, JSON parse failure), logs a warning and moves to the
-        next provider. If all providers fail, raises the last exception so the
-        bot's fail-open logic can handle it.
+        Implements Strict Global Circuit Breaker:
+        - If ALL providers are on cooldown, returns fail-open immediately with
+          ZERO HTTP requests (no API cost, no loop).
+        - Limits to CUSTOM_API_MAX_ATTEMPTS providers per message (default 2).
+        - Uses shared httpx.AsyncClient for connection pooling.
+        - Concurrency guarded by global asyncio.Semaphore(3).
 
         Args:
             state: Text content to evaluate (may include OCR-extracted text from images).
@@ -326,59 +361,76 @@ class AsyncTypeSafe:
         """
         target_model = model or self.model
 
-        # Build system prompt and messages once (same for all providers)
         system_prompt = self._build_system_prompt(state, questions)
 
-        # Build text-only user content
         user_content = state if isinstance(state, str) else str(state)
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ]
 
+        # Strict Global Circuit Breaker: if ALL providers are on cooldown,
+        # short-circuit with fail-open and make ZERO HTTP requests.
+        if self._all_providers_on_cooldown():
+            earliest = min(
+                self._provider_cooldown_until.get(p.name, 0.0) for p in self.providers
+            )
+            remaining = max(0.0, earliest - time.monotonic())
+            logger.warning(
+                "CIRCUIT BREAKER OPEN: All %d provider(s) on cooldown. "
+                "Skipping API call entirely (fail-open). "
+                "First provider cooldown expires in %.1f seconds.",
+                len(self.providers),
+                remaining,
+            )
+            raise TypeSafeError(
+                f"Circuit breaker open: all providers on cooldown "
+                f"(retry in {remaining:.0f}s)"
+            )
+
         last_exception: Optional[Exception] = None
-
-        # Build the ordered list of providers to try.
-        # If all providers are on cooldown, still include all of them (fail-open).
-        available = [p for p in self.providers if self._is_provider_cooled_down(p)]
-        if not available:
-            available = list(self.providers)
-
+        attempts = 0
         tried_names: set = set()
 
-        for provider in available:
-            if provider.name in tried_names:
-                continue
-            tried_names.add(provider.name)
+        async with _api_semaphore:
+            available = [
+                p for p in self.providers if self._is_provider_cooled_down(p)
+            ]
 
-            url = self._build_chat_completions_url_for(provider)
-            headers: Dict[str, str] = {"Content-Type": "application/json"}
-            if provider.api_key:
-                headers["Authorization"] = f"Bearer {provider.api_key}"
+            for provider in available:
+                if attempts >= self._max_attempts:
+                    break
+                if provider.name in tried_names:
+                    continue
+                tried_names.add(provider.name)
+                attempts += 1
 
-            payload: Dict[str, Any] = {
-                "model": provider.model or target_model,
-                "messages": messages,
-                "temperature": 0.1,
-            }
+                url = self._build_chat_completions_url_for(provider)
+                headers: Dict[str, str] = {"Content-Type": "application/json"}
+                if provider.api_key:
+                    headers["Authorization"] = f"Bearer {provider.api_key}"
 
-            try:
-                async with httpx.AsyncClient(timeout=provider.timeout) as client:
+                payload: Dict[str, Any] = {
+                    "model": provider.model or target_model,
+                    "messages": messages,
+                    "temperature": 0.0,
+                    "max_tokens": 200,
+                }
+
+                try:
+                    client = await self._get_client()
                     resp = await client.post(url, headers=headers, json=payload)
                     status_code = getattr(resp, "status_code", 200)
 
-                    # Retryable HTTP errors -> cooldown and try next provider
                     if isinstance(status_code, int) and status_code >= 400:
                         retry_after = self._extract_retry_after(resp)
                         exc = self._build_http_error(resp, url)
                         self._put_provider_on_cooldown(provider, retry_after)
                         last_exception = exc
 
-                        # Non-retryable auth errors (401, 403) should not fall back
                         if status_code in (401, 403):
                             raise exc
 
-                        # Continue to next provider
                         continue
 
                     if hasattr(resp, "raise_for_status") and callable(resp.raise_for_status):
@@ -388,45 +440,38 @@ class AsyncTypeSafe:
                     if hasattr(data, "__await__"):
                         data = await data
 
-                # Success — parse and return
+                except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+                    logger.warning("Provider '%s' connection/timeout error: %s", provider.name, exc)
+                    self._put_provider_on_cooldown(provider)
+                    last_exception = exc
+                    continue
+
+                except TypeSafeRateLimitError as exc:
+                    self._put_provider_on_cooldown(provider, exc.retry_after_ms / 1000.0 if exc.retry_after_ms else None)
+                    last_exception = exc
+                    continue
+
+                except TypeSafeInternalServerError as exc:
+                    self._put_provider_on_cooldown(provider)
+                    last_exception = exc
+                    continue
+
+                except (json.JSONDecodeError, ValueError, KeyError) as exc:
+                    logger.warning("Provider '%s' returned unparseable response: %s", provider.name, exc)
+                    self._put_provider_on_cooldown(provider)
+                    last_exception = exc
+                    continue
+
+                except TypeSafeAuthenticationError:
+                    raise
+
+                except TypeSafeAPIError as exc:
+                    raise
+
                 return self._build_evaluation_response(
                     data, provider.model or target_model, questions
                 )
 
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-                logger.warning("Provider '%s' connection/timeout error: %s", provider.name, exc)
-                self._put_provider_on_cooldown(provider)
-                last_exception = exc
-                continue
-
-            except TypeSafeRateLimitError as exc:
-                # 429 already handled above, but catch here too for safety
-                self._put_provider_on_cooldown(provider, exc.retry_after_ms / 1000.0 if exc.retry_after_ms else None)
-                last_exception = exc
-                continue
-
-            except TypeSafeInternalServerError as exc:
-                # 5xx -> cooldown and try next
-                self._put_provider_on_cooldown(provider)
-                last_exception = exc
-                continue
-
-            except (json.JSONDecodeError, ValueError, KeyError) as exc:
-                # JSON parse failure -> treat as retryable, try next provider
-                logger.warning("Provider '%s' returned unparseable response: %s", provider.name, exc)
-                self._put_provider_on_cooldown(provider)
-                last_exception = exc
-                continue
-
-            except TypeSafeAuthenticationError:
-                # 401/403 — do NOT fall back; authentication is provider-specific
-                raise
-
-            except TypeSafeAPIError as exc:
-                # Other 4xx errors — do NOT fall back
-                raise
-
-        # All providers exhausted without success -> raise last exception for fail-open
         if last_exception is not None:
             raise last_exception
         raise TypeSafeError("All providers failed without returning a usable response")
@@ -505,23 +550,19 @@ class AsyncTypeSafe:
             content = choices_data[0].get("message", {}).get("content", "")
             answers_data = self._parse_json_content(content)
 
-        # Build QuestionResult objects with validation
         results: Dict[str, QuestionResult] = {}
         for q in questions:
             qid = q.id
             ans = answers_data.get(qid, {})
             if isinstance(ans, dict):
                 ans["type"] = "choice" if isinstance(q, Choice) else "noul"
-                # Validate choice against options
                 if isinstance(q, Choice) and "choice" in ans:
                     ans["choice"] = self._validate_choice(ans["choice"], q.options)
-                # Clamp probabilities
                 if "probabilities" in ans and isinstance(ans["probabilities"], dict):
                     clamped_probs: Dict[str, float] = {}
                     for k, v in ans["probabilities"].items():
                         clamped_probs[k] = self._clamp_probability(v)
                     ans["probabilities"] = clamped_probs
-                # Clamp noul/confidence to 0.0-1.0
                 if "noul" in ans:
                     ans["noul"] = self._clamp_probability(ans["noul"])
                 if "confidence" in ans:
@@ -532,7 +573,6 @@ class AsyncTypeSafe:
                 ans or {},
             )
 
-        # Map usage tokens
         usage = data.get("usage", {})
         mapped_usage = {
             "input_tokens": usage.get("prompt_tokens", 0),
@@ -593,12 +633,10 @@ class AsyncTypeSafe:
             return {}
 
         cleaned = content.strip()
-        # Remove ```json ... ``` or ``` ... ``` fences
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
         cleaned = re.sub(r"\s*```$", "", cleaned, flags=re.MULTILINE)
         cleaned = cleaned.strip()
 
-        # Try direct parse first
         try:
             data = json.loads(cleaned)
             if isinstance(data, dict) and "answers" in data:
@@ -608,7 +646,6 @@ class AsyncTypeSafe:
         except json.JSONDecodeError:
             pass
 
-        # Try to extract JSON object using brace matching
         start = cleaned.find("{")
         if start == -1:
             return {}
@@ -655,7 +692,6 @@ class AsyncTypeSafe:
             return options[0] if options else ""
         if choice in options:
             return choice
-        # Try case-insensitive match
         for opt in options:
             if str(choice).lower() == opt.lower():
                 return opt

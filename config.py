@@ -31,8 +31,15 @@ CUSTOM_API_3_BASE_URL: str = os.environ.get("CUSTOM_API_3_BASE_URL", "")
 CUSTOM_API_3_KEY: str = os.environ.get("CUSTOM_API_3_KEY", "")
 CUSTOM_API_3_MODEL: str = os.environ.get("CUSTOM_API_3_MODEL", "")
 
-# Global timeout for all provider requests (seconds)
-CUSTOM_API_TIMEOUT: float = float(os.environ.get("CUSTOM_API_TIMEOUT", "5.0"))
+# Global timeout for all provider requests (seconds) — Read timeout for AI responses
+CUSTOM_API_TIMEOUT: float = float(os.environ.get("CUSTOM_API_TIMEOUT", "15.0"))
+# Connect timeout (seconds) — fail fast if server not reachable (no charge)
+CUSTOM_API_CONNECT_TIMEOUT: float = float(os.environ.get("CUSTOM_API_CONNECT_TIMEOUT", "3.0"))
+# Max number of providers to try per single message (prevent API cost explosion)
+CUSTOM_API_MAX_ATTEMPTS: int = int(os.environ.get("CUSTOM_API_MAX_ATTEMPTS", "2"))
+
+# Profiler switch — when False, profiler.py will NOT call AI (saves API cost)
+ENABLE_PROFILER: bool = os.environ.get("ENABLE_PROFILER", "false").lower() == "true"
 
 # Image moderation settings
 ENABLE_IMAGE_MODERATION: bool = os.environ.get("ENABLE_IMAGE_MODERATION", "true").lower() == "true"

@@ -12,6 +12,7 @@ import pytest_asyncio
 
 from database import Database
 from main import on_message, profile_user, profile_user_context
+import config
 from profiler import (
     UserProfileData,
     build_profile_container,
@@ -363,7 +364,8 @@ async def test_profile_user_command_from_cache(db: Database):
     mock_typesafe = AsyncMock()
     mock_typesafe.evaluate = AsyncMock(return_value=make_mock_typesafe_response())
 
-    with patch("main.db_instance", db), patch("main.typesafe_client", mock_typesafe):
+    with patch("main.db_instance", db), patch("main.typesafe_client", mock_typesafe), \
+         patch("main.ENABLE_PROFILER", True):
         await profile_user.callback(
             interaction=interaction,
             user=target_member,

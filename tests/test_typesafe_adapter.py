@@ -22,6 +22,12 @@ from typesafe import (
 )
 
 
+@pytest.fixture(autouse=True)
+def reset_global_cooldown():
+    """ล้าง global cooldown state ก่อนแต่ละเทสต์ ป้องกันเทสต์รบกวนกัน (shared state)"""
+    import typesafe
+    typesafe._global_provider_cooldown_until.clear()
+
 def test_choice_and_noul_dataclasses():
     c = Choice(
         id="politeness_classification",
@@ -281,10 +287,16 @@ async def test_async_typesafe_no_api_key_ollama():
 
 @pytest.mark.asyncio
 async def test_http_fallback_maps_401_and_429_to_typed_exceptions():
-    client = AsyncTypeSafe(api_key="mock_api_key")
+    """401 -> TypeSafeAuthenticationError (no fallback), 429 -> TypeSafeRateLimitError."""
+    from typesafe import ProviderConfig
+
+    # Use 2 providers so cooldown on first doesn't trigger circuit breaker on second sub-test
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="model-2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
     questions = [Choice(id="politeness_classification", options=["POLITE", "IMPOLITE"])]
 
-    # Test 401 mapping
+    # Test 401 mapping — should raise immediately (no fallback to p2)
     with patch("httpx.AsyncClient.post") as mock_post:
         mock_resp_401 = AsyncMock()
         mock_resp_401.status_code = 401
@@ -297,7 +309,9 @@ async def test_http_fallback_maps_401_and_429_to_typed_exceptions():
             await client.evaluate("Test message", questions)
         assert exc_info.value.status == 401
 
-    # Test 429 mapping
+    # Test 429 mapping — p1 gets cooldown, p2 should still be available (but we mock all to 429)
+    # Use fresh client to avoid cooldown leakage
+    client2 = AsyncTypeSafe(providers=[p1, p2])
     with patch("httpx.AsyncClient.post") as mock_post:
         mock_resp_429 = AsyncMock()
         mock_resp_429.status_code = 429
@@ -307,7 +321,7 @@ async def test_http_fallback_maps_401_and_429_to_typed_exceptions():
         mock_post.return_value = mock_resp_429
 
         with pytest.raises(TypeSafeRateLimitError) as exc_info:
-            await client.evaluate("Test message", questions)
+            await client2.evaluate("Test message", questions)
         assert exc_info.value.status == 429
         assert getattr(exc_info.value, "retry_after_ms", None) == 60000.0
 
@@ -596,8 +610,8 @@ async def test_cooldown_skips_failed_provider():
     assert "p2.example.com" in call_urls[0]
 
 @pytest.mark.asyncio
-async def test_all_providers_on_cooldown_attempts_first_anyway():
-    """If all providers are on cooldown, still attempt the first one (fail-open)."""
+async def test_all_providers_on_cooldown_circuit_breaker():
+    """If all providers are on cooldown, circuit breaker opens → TypeSafeError, ZERO HTTP calls."""
     from typesafe import ProviderConfig
 
     p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
@@ -605,25 +619,24 @@ async def test_all_providers_on_cooldown_attempts_first_anyway():
     client = AsyncTypeSafe(providers=[p1, p2])
 
     # Put both providers on cooldown
-    client._put_provider_on_cooldown(p1)
-    client._put_provider_on_cooldown(p2)
+    client._put_provider_on_cooldown(p1, retry_after_seconds=60.0)
+    client._put_provider_on_cooldown(p2, retry_after_seconds=60.0)
 
     questions = [
         Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
     ]
 
-    async def fake_post(*args, **kwargs):
-        mock_resp = AsyncMock()
-        mock_resp.status_code = 200
-        mock_resp.headers = {}
-        mock_resp.json = MagicMock(return_value=_make_success_response(model="model-1"))
-        mock_resp.raise_for_status = lambda: None
-        return mock_resp
+    http_calls = []
+    async def counting_post(*args, **kwargs):
+        http_calls.append(1)
+        raise AssertionError("HTTP should NOT be called when circuit breaker is open")
 
-    with patch("httpx.AsyncClient.post", side_effect=fake_post):
-        resp = await client.evaluate("Hello", questions)
+    with patch("httpx.AsyncClient.post", side_effect=counting_post):
+        with pytest.raises(TypeSafeError) as exc_info:
+            await client.evaluate("Hello", questions)
 
-    assert resp.questions["politeness_classification"].choice == "POLITE"
+    assert "Circuit breaker open" in str(exc_info.value)
+    assert len(http_calls) == 0, f"Expected 0 HTTP calls, got {len(http_calls)}"
 
 @pytest.mark.asyncio
 async def test_all_providers_fail_raises_last_exception():
@@ -663,7 +676,7 @@ async def test_text_timeout_uses_provider_timeout_when_no_images():
     from typesafe import ProviderConfig
 
     p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="model-1", timeout=5.0)
-    client = AsyncTypeSafe(providers=[p1])
+    client = AsyncTypeSafe(providers=[p1], timeout=5.0)
 
     questions = [
         Choice(id="politeness_classification", options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"], description="Politeness check")
@@ -689,6 +702,149 @@ async def test_text_timeout_uses_provider_timeout_when_no_images():
         with patch.object(httpx.AsyncClient, "__init__", capturing_init):
             await client.evaluate("Hello", questions)
 
-    # Provider timeout (5.0) should be used when no images
-    assert captured_timeout.get("timeout") == 5.0
+    # Provider timeout (5.0) should be used as read timeout
+    captured_tmo = captured_timeout.get("timeout")
+    assert captured_tmo is not None
+    assert captured_tmo.read == 5.0, f"Expected read timeout 5.0, got {captured_tmo.read}"
+    assert captured_tmo.connect == 3.0, f"Expected connect timeout 3.0, got {captured_tmo.connect}"
 
+
+
+# ---------------------------------------------------------------------------
+# Anti-Loop & API Cost Guard Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_all_providers_on_cooldown_zero_http_calls():
+    """เมื่อทุก provider ติด cooldown → ไม่มี HTTP request ออกไปเลย (0 calls)"""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="m1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="m2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
+
+    # Put both providers on cooldown for 60 seconds
+    client._put_provider_on_cooldown(p1, retry_after_seconds=60.0)
+    client._put_provider_on_cooldown(p2, retry_after_seconds=60.0)
+
+    questions = [Choice(id="politeness_classification", options=["POLITE", "IMPOLITE"], description="Check")]
+
+    http_call_count = 0
+
+    async def counting_post(*args, **kwargs):
+        nonlocal http_call_count
+        http_call_count += 1
+        raise AssertionError("HTTP should NOT be called when circuit breaker is open")
+
+    with patch("httpx.AsyncClient.post", side_effect=counting_post):
+        with pytest.raises(TypeSafeError) as exc_info:
+            await client.evaluate("Hello", questions)
+
+    assert "Circuit breaker open" in str(exc_info.value)
+    assert http_call_count == 0, f"Expected 0 HTTP calls, got {http_call_count}"
+
+
+@pytest.mark.asyncio
+async def test_max_attempts_limit_respected():
+    """1 ข้อความไม่ยิงเกิน CUSTOM_API_MAX_ATTEMPTS (default=2) ครั้ง"""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="m1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="m2", timeout=5.0)
+    p3 = ProviderConfig(name="p3", base_url="https://p3.example.com/v1", api_key="k3", model="m3", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2, p3])
+
+    questions = [Choice(id="politeness_classification", options=["POLITE", "IMPOLITE"], description="Check")]
+
+    call_urls = []
+
+    async def failing_post(*args, **kwargs):
+        url = args[0] if args else kwargs.get("url", "")
+        call_urls.append(url)
+        # All providers return 500
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 500
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value={"error": {"message": "Internal Server Error"}})
+        mock_resp.text = '{"error": {"message": "Internal Server Error"}}'
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=failing_post):
+        with pytest.raises(TypeSafeError):
+            await client.evaluate("Hello", questions)
+
+    # Should have tried at most max_attempts (2) providers, not all 3
+    assert len(call_urls) <= config.CUSTOM_API_MAX_ATTEMPTS, (
+        f"Expected at most {config.CUSTOM_API_MAX_ATTEMPTS} attempts, got {len(call_urls)}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_payload_contains_max_tokens_and_temperature_zero():
+    """Payload ต้องมี max_tokens=200 และ temperature=0.0 ทุกครั้ง"""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="m1", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1])
+
+    questions = [Choice(id="politeness_classification", options=["POLITE", "IMPOLITE"], description="Check")]
+
+    captured_payload = {}
+
+    async def capture_post(*args, **kwargs):
+        captured_payload.update(kwargs.get("json", {}))
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value={
+            "model": "m1",
+            "choices": [{"message": {"content": '{ "answers": { "politeness_classification": { "type": "choice", "choice": "POLITE", "confidence": 0.9 } } }'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=capture_post):
+        await client.evaluate("Hello", questions)
+
+    assert captured_payload.get("max_tokens") == 200, f"Expected max_tokens=200, got {captured_payload.get('max_tokens')}"
+    assert captured_payload.get("temperature") == 0.0, f"Expected temperature=0.0, got {captured_payload.get('temperature')}"
+
+
+# ---------------------------------------------------------------------------
+# Moderator Local Pre-filter Tests
+# ---------------------------------------------------------------------------
+
+from moderator import _is_locally_safe_content
+
+
+@pytest.mark.parametrize("content", [
+    "55555",
+    "555",
+    "123",
+    "ครับ",
+    "ค่ะ",
+    "ok",
+    "โอเค",
+    "ขอบคุณ",
+    "สวัสดี",
+    "😂",
+    "😂😂😂",
+    "!!!",
+    "???",
+])
+def test_locally_safe_content_skips_api(content):
+    """เนื้อหาปลอดภัยสั้นๆ (ตัวเลข, อีโมจิ, คำขานรับ) ไม่เรียก API"""
+    assert _is_locally_safe_content(content) is True
+
+
+@pytest.mark.parametrize("content", [
+    "This is a bad word message",
+    "ส่งลิงก์ฟรีสตีมการ์ดมาเลย",
+    "scam link http://fake.com",
+    "คุณโง่มาก",
+    "normal conversation message",
+])
+def test_locally_unsafe_content_calls_api(content):
+    """เนื้อหาทั่วไปต้องเรียก API"""
+    assert _is_locally_safe_content(content) is False

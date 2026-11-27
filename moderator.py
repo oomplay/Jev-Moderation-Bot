@@ -11,17 +11,65 @@ from __future__ import annotations
 
 import datetime
 import logging
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 import discord
 from discord import ui
 
+from config import ENABLE_PROFILER
 from database import Database, GuildSettings, db_instance
 from media_utils import extract_media_from_message
 from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
 from container import create_container, create_container_view
 
 logger = logging.getLogger("moderator")
+
+# ---------------------------------------------------------------------------
+# Local Pre-filter: short safe messages that never need API call (saves quota)
+# ---------------------------------------------------------------------------
+_SAFE_SHORT_WORDS = {
+    "ครับ", "ค่ะ", "คะ", "นะ", "จ้ะ", "จ้า", "เจ้า",
+    "ok", "okay", "โอเค", "โอเคจ้า", "โอเคครับ", "โอเคค่ะ",
+    "ขอบคุณ", "ขอบใจ", "ขอบคุณครับ", "ขอบคุณค่ะ",
+    "สวัสดี", "สวัสดีครับ", "สวัสดีค่ะ",
+    "ใช่", "ไม่ใช่", "ดี", "เยี่ยม", "เยี่ยมมาก",
+    "ฮา", "ฮ่า", "555", "5555", "55555", "ฮ่าๆ", "ฮ่าๆๆ",
+    "อืม", "อือ", "อ้าว", "อะไรนะ", "จริงเหรอ",
+}
+
+# Regex: only digits (with optional +)
+_DIGITS_ONLY_RE = re.compile(r"^[\d\s\+\-,\.]+$")
+
+
+def _is_locally_safe_content(content: str) -> bool:
+    """ตรวจสอบว่าเป็นเนื้อหาที่ปลอดภัยแน่นอน ไม่ต้องเรียก API.
+
+    คืนค่า True ถ้าเป็น:
+      - ตัวเลขล้วน (เช่น \"55555\", \"123\")
+      - อีโมจิ/สัญลักษณ์/วรรคตอนล้วน (ไม่มีตัวอักษร)
+      - คำขานรับสั้นๆ ที่ปลอดภัยแน่นอน (เช่น \"ครับ\", \"ค่ะ\", \"ok\", \"โอเค\")
+    """
+    stripped = content.strip()
+    if not stripped:
+        return True  # empty -> skip
+
+    # Short safe word (exact match, case-insensitive)
+    if stripped.lower() in _SAFE_SHORT_WORDS:
+        return True
+
+    # Digits only (with separators)
+    if _DIGITS_ONLY_RE.match(stripped):
+        return True
+
+    # Emoji/symbol/punctuation only (no alphanumeric)
+    has_letter = bool(re.search(r"[A-Za-z\u0E00-\u0E7F]", stripped))
+    has_digit = bool(re.search(r"\d", stripped))
+    if not has_letter and not has_digit and stripped:
+        # Only symbols/emoji/punctuation/whitespace
+        return True
+
+    return False
 
 
 def build_state_summary(
@@ -523,7 +571,19 @@ class MessageModerator:
         guild = message.guild
         settings = await self.db.get_guild_settings(guild.id)
 
-        # 3. Evaluate with TypeSafe AI inside try/except block
+        # 3. STRICT: skip messages in mod_log_channel_id channel (before OCR and API)
+        if settings.mod_log_channel_id and message.channel.id == settings.mod_log_channel_id:
+            logger.debug("Skip moderation — message is in mod-log channel %s", message.channel.id)
+            return False
+
+        # 4. Local pre-filter: safe short content never calls API (saves quota)
+        if message.content.strip() and _is_locally_safe_content(message.content):
+            logger.debug(
+                "Skip API call — locally safe content: %r", message.content[:80]
+            )
+            return False
+
+        # 5. Evaluate with TypeSafe AI inside try/except block
         try:
             response, state_summary, ocr_texts = await self.evaluate_message(message, settings)
         except Exception as exc:
