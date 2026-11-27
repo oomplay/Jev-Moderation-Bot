@@ -1,6 +1,6 @@
 # Jev Moderation Bot
 
-A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev System One). It filters spam, scam links, and toxic speech in real time using **OpenAI-compatible Multi-Provider Fallback (3 providers)**, escalates offenses progressively, and includes **Local EasyOCR** for image/GIF content moderation with 4K downscaling, SHA-256 caching, per-user rate limiting, and global concurrency control.
+A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev System One). It filters spam, scam links, and toxic speech in real time using **OpenAI-compatible Multi-Provider Fallback (3 providers)**, escalates offenses progressively, and includes **Local OpenThai 2.1 LineOCR** for image/GIF content moderation with 4K downscaling, SHA-256 caching, per-user rate limiting, and global concurrency control.
 
 ---
 
@@ -11,7 +11,7 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | **Multi-Provider AI Fallback** | Up to 3 OpenAI-compatible API providers with automatic failover on 500/429/timeout errors |
 | **Progressive Discipline** | 4-stage escalation: Warning → Final Warning → 10m Timeout → 60m Timeout |
 | **Thai DM Notices** | Warning messages sent to users in Thai across all 4 offense levels |
-| **Local EasyOCR (Thai+English)** | OCR on image/GIF attachments, stickers, and embeds — no Vision API quota wasted on image-only messages |
+| **Local OpenThai 2.1 LineOCR (Thai)** | OCR on image/GIF attachments, stickers, and embeds — no Vision API quota wasted on image-only messages |
 | **4K Downscaling** | Images larger than `OCR_MAX_DIMENSION` (1280px) are downscaled before OCR to protect RAM/CPU |
 | **SHA-256 LRU Cache** | Repeated images return cached OCR text instantly (max 256 entries) without re-running OCR |
 | **Per-User Rate Limit** | Sliding window rate limit per `user_id` (default: 3 OCR calls per 30s) |
@@ -61,7 +61,7 @@ source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-> **Note:** `requirements.txt` begins with `--extra-index-url https://download.pytorch.org/whl/cpu` so that `pip install` automatically pulls the CPU-only builds of `torch` and `torchvision` (small, no CUDA) on fresh Linux servers.
+> **Note:** `requirements.txt` uses CPU-only packages (`onnxruntime`, `opencv-python-headless`) with no CUDA dependencies, suitable for fresh Linux servers.
 
 ### 3. Environment Variables
 Copy `.env.example` to `.env`:
@@ -157,7 +157,7 @@ Application commands are **not** synced automatically on startup. Run the owner 
 
 ---
 
-## 🖼️ Local EasyOCR — Image/GIF Moderation
+## 🖼️ Local OpenThai 2.1 LineOCR — Image/GIF Moderation
 
 When image moderation is enabled (`ENABLE_IMAGE_MODERATION=true`), the bot processes attachments, stickers, and embed images through the following pipeline:
 
@@ -180,7 +180,7 @@ Global Concurrency Semaphore (max 2 concurrent OCR, 5s queue timeout)
 4K Downscaling (ถ้า > 1280px → ย่อเหลือ 1280px รักษาสัดส่วน)
     │
     ▼
-EasyOCR (CPU-only, Thai + English, confidence > 0.25)
+OpenThai 2.1 LineOCR (CPU-only, Thai + English, confidence > 0.25)
     │
     ▼
 OCR text sent to TypeSafe AI Text Moderation API
@@ -243,7 +243,7 @@ git commit -m "chore: remove secrets and database from tracking"
 Tests cover:
 - SQLite migrations, message caching, channel scraping
 - Escalation ladders, admin view permissions, slash commands
-- EasyOCR 4K downscaling, SHA-256 cache hits, per-user rate limit, semaphore queue timeout
+- OpenThai 2.1 LineOCR 4K downscaling, SHA-256 cache hits, per-user rate limit, semaphore queue timeout
 - Multi-provider fallback logic
 
 ---

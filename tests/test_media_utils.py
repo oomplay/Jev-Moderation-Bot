@@ -1,4 +1,4 @@
-"""Unit tests for media_utils.py - Local OCR (EasyOCR) processing."""
+"""Unit tests for media_utils.py - Local OCR (OpenThai 2.1 LineOCR) processing."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from unittest.mock import patch, MagicMock
 import pytest
 from PIL import Image
 
+import media_utils
 from media_utils import (
     OCR_MAX_CONCURRENCY,
     OCR_MAX_DIMENSION,
@@ -16,6 +17,7 @@ from media_utils import (
     _check_user_rate_limit,
     _downscale_image_if_needed,
     _ocr_cache,
+    _ocr_engine,
     _ocr_semaphore,
     _user_rate_limits,
     extract_media_from_message,
@@ -39,9 +41,10 @@ def make_static_image_bytes(
 
 @pytest.fixture(autouse=True)
 def clear_ocr_state():
-    """ล้าง OCR cache และ rate limiter state ก่อนทุกเทสต์ ป้องกันเทสต์รบกวนกัน"""
+    """ล้าง OCR cache, rate limiter state, และ LineOCR engine singleton ก่อนทุกเทสต์ ป้องกันเทสต์รบกวนกัน"""
     _ocr_cache.clear()
     _user_rate_limits.clear()
+    media_utils._ocr_engine = None
 
 
 def make_animated_gif_bytes(frame_count: int = 5, width: int = 400, height: int = 300) -> bytes:
@@ -226,7 +229,7 @@ def test_downscale_image_if_needed_small_not_changed():
 
 @pytest.mark.asyncio
 async def test_ocr_cache_hit_skips_ocr():
-    """ภาพเดียวกันส่งซ้ำ → คืนค่าจากแคช ไม่เรียก EasyOCR ซ้ำ"""
+    """ภาพเดียวกันส่งซ้ำ → คืนค่าจากแคช ไม่เรียก LineOCR ซ้ำ"""
     image_bytes = make_static_image_bytes()
     with patch("media_utils._ocr_image_sync", return_value=[("คำทดสอบ", 0.9)]) as mock_ocr:
         result1 = await ocr_image_bytes(image_bytes, user_id=1)

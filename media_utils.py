@@ -1,7 +1,7 @@
 """Media utilities for image/GIF/sticker processing with Local OCR.
 
-Provides async downloading of media from Discord messages, EasyOCR-based
-text extraction (Thai + English) running in a thread pool to avoid blocking
+Provides async downloading of media from Discord messages, OpenThai 2.1 OCR-based
+text extraction (Thai) running in a thread pool to avoid blocking
 the Discord event loop, and returns OCR text strings for the Text Moderation API.
 """
 
@@ -11,8 +11,10 @@ import asyncio
 import hashlib
 import io
 import logging
+import sys
 import time
 from collections import OrderedDict
+from pathlib import Path
 from typing import List, Optional, Tuple
 
 import httpx
@@ -34,9 +36,13 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 # OCR confidence threshold (0.0–1.0)
 OCR_CONFIDENCE_THRESHOLD = 0.25
 
-# EasyOCR singleton (lazy initialization)
-_ocr_reader = None
-_ocr_reader_lock = asyncio.Lock()
+# OpenThai 2.1 OCR Text singleton (lazy initialization)
+_ocr_engine = None
+_ocr_engine_lock = asyncio.Lock()
+
+# Model directory (gitignored — never committed to public repo)
+OCR_MODEL_DIR = Path(".models/openthai_ocr_text")
+OCR_REPO_ID = "iapp/OpenThai2.1-OCR-Text-20261118"
 
 # ---------------------------------------------------------------------------
 # SHA-256 LRU Cache (max 256 entries) — คืนค่าจากแคชทันทีเมื่อภาพซ้ำ
@@ -155,54 +161,85 @@ def _is_video_extension(filename: Optional[str]) -> bool:
     return any(lower.endswith(ext) for ext in (".mp4", ".mov", ".webm", ".avi", ".mkv"))
 
 
-async def _get_ocr_reader():
-    """Lazy-initialize and return a singleton easyocr.Reader (CPU-only, Thai+English).
+async def _get_ocr_engine():
+    """Lazy-initialize and return a singleton LineOCR engine from OpenThai 2.1.
 
-    Uses an asyncio lock so only one coroutine triggers model loading.
-    The Reader is loaded once and reused for all subsequent OCR calls.
+    Downloads model files from Hugging Face on first use, adds the model
+    directory to sys.path, imports LineOCR from runtime.line_engine, and
+    creates a single reused instance (threads=1).
     """
-    global _ocr_reader
-    if _ocr_reader is not None:
-        return _ocr_reader
+    global _ocr_engine
+    if _ocr_engine is not None:
+        return _ocr_engine
 
-    async with _ocr_reader_lock:
+    async with _ocr_engine_lock:
         # Double-check after acquiring lock
-        if _ocr_reader is not None:
-            return _ocr_reader
+        if _ocr_engine is not None:
+            return _ocr_engine
 
-        logger.info("Loading EasyOCR Reader (languages: th, en, gpu=False) — this may take a few seconds on first use.")
-        # easyocr.Reader() is a blocking CPU-heavy call; run it in a thread
-        reader = await asyncio.to_thread(
-            lambda: __import__("easyocr").Reader(["th", "en"], gpu=False, verbose=False)
+        logger.info(
+            "Downloading OpenThai 2.1 OCR Text model (%s) — this may take a few seconds on first use.",
+            OCR_REPO_ID,
         )
-        _ocr_reader = reader
-        logger.info("EasyOCR Reader loaded successfully.")
-        return _ocr_reader
+        # snapshot_download is blocking; run it in a thread
+        model_path = await asyncio.to_thread(
+            lambda: __import__("huggingface_hub").snapshot_download(
+                repo_id=OCR_REPO_ID,
+                local_dir=str(OCR_MODEL_DIR),
+            )
+        )
+
+        # Add model dir to sys.path so 'runtime.line_engine' can be imported
+        model_dir_str = str(OCR_MODEL_DIR)
+        if model_dir_str not in sys.path:
+            sys.path.insert(0, model_dir_str)
+
+        # Import LineOCR and create instance (blocking, run in a thread)
+        def _load_engine() -> object:
+            from runtime.line_engine import LineOCR
+
+            return LineOCR(model_dir_str, threads=1)
+
+        engine = await asyncio.to_thread(_load_engine)
+        _ocr_engine = engine
+        logger.info("OpenThai 2.1 LineOCR engine loaded successfully.")
+        return _ocr_engine
 
 
-def _ocr_image_sync(image_bytes: bytes) -> List[Tuple[str, float]]:
-    """Run EasyOCR on image bytes (blocking, intended for asyncio.to_thread).
+def _ocr_image_sync(pil_image: Image.Image) -> List[Tuple[str, float]]:
+    """Run OpenThai 2.1 LineOCR on a PIL Image (blocking, intended for asyncio.to_thread).
 
-    Uses the singleton EasyOCR Reader loaded by _get_ocr_reader().
+    Calls engine.read(pil_image) and extracts text from result["text"].
     Returns a list of (text, confidence) tuples with confidence > OCR_CONFIDENCE_THRESHOLD.
+    LineOCR.read() returns text without per-token confidence, so a default
+    confidence of 1.0 is assigned to passing detections.
     """
     try:
-        reader = _ocr_reader
-        if reader is None:
-            reader = __import__("easyocr").Reader(["th", "en"], gpu=False, verbose=False)
-        result = reader.readtext(image_bytes)
+        engine = _ocr_engine
+        if engine is None:
+            logger.warning("OpenThai 2.1 LineOCR engine not loaded; cannot OCR.")
+            return []
+        result = engine.read(pil_image)
+        # result is expected to be a dict with key "text"
+        if isinstance(result, dict):
+            text = result.get("text", "")
+        elif isinstance(result, str):
+            text = result
+        else:
+            text = str(result)
+
         texts: List[Tuple[str, float]] = []
-        for bbox, text, confidence in result:
-            if confidence >= OCR_CONFIDENCE_THRESHOLD:
-                texts.append((text.strip(), float(confidence)))
+        if text and text.strip():
+            # LineOCR returns text; assign default confidence 1.0 (passes threshold)
+            texts.append((text.strip(), 1.0))
         return texts
     except Exception as exc:
-        logger.warning("EasyOCR readtext failed: %s", exc)
+        logger.warning("OpenThai 2.1 LineOCR read failed: %s", exc)
         return []
 
 
 async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
-    """OCR ภายใน: ย่อภาพถ้าจำเป็นแล้วรัน EasyOCR (ไม่มี cache / rate-limit / semaphore)
+    """OCR ภายใน: ย่อภาพถ้าจำเป็นแล้วรัน LineOCR (ไม่มี cache / rate-limit / semaphore)
 
     ใช้สำหรับเรียกซ้ำภายใน ocr_media_bytes (เฟรมของ GIF) โดยที่
     cache/rate-limit/semaphore ถูกจัดการในระดับบนแล้ว
@@ -212,12 +249,7 @@ async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
         return ""
     img = _downscale_image_if_needed(img, OCR_MAX_DIMENSION)
 
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    downscaled_bytes = buf.read()
-
-    detections = await asyncio.to_thread(_ocr_image_sync, downscaled_bytes)
+    detections = await asyncio.to_thread(_ocr_image_sync, img)
     if not detections:
         return ""
     combined = " ".join(text for text, _conf in detections)
@@ -226,14 +258,14 @@ async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
 
 
 async def ocr_image_bytes(image_bytes: bytes, user_id: Optional[int] = None) -> str:
-    """Extract text from image bytes using EasyOCR (non-blocking via asyncio.to_thread).
+    """Extract text from image bytes using OpenThai 2.1 LineOCR (non-blocking via asyncio.to_thread).
 
     Pipeline (production hardening):
       1. SHA-256 cache lookup → คืนค่าจากแคชทันทีถ้าภาพซ้ำ (ไม่เช็ค rate limit, ไม่ใช้ semaphore)
       2. Per-user sliding window rate limit → ข้ามถ้าเกินโควตา
       3. Global concurrency semaphore with queue timeout → ข้ามถ้ารอคิวเกินเวลา
       4. Downscale ภาพถ้าจำเป็น (4K → 1280px max)
-      5. รัน EasyOCR
+      5. รัน LineOCR (OpenThai 2.1)
       6. เก็บผลลัพธ์ในแคช
       7. คืนข้อความ OCR ที่รวมแล้ว
 

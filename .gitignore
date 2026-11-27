@@ -12,6 +12,9 @@ myenv
 # Environment
 .env
 
+# Local OCR model cache (OpenThai 2.1 — never commit model weights to public repo)
+.models/
+
 # Database
 *.db
 *.db-journal
