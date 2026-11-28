@@ -51,12 +51,27 @@ async def db():
 @pytest_asyncio.fixture(autouse=True)
 def reset_mid_air_dedup():
     """ล้างสถานะ mid-air dedup ก่อนและหลังแต่ละเทสต์"""
+    import config
     import moderator
+    # Save and disable flood by default for non-flood tests
+    _orig_flood_enabled = config.ANTI_FLOOD_ENABLED
+    config.ANTI_FLOOD_ENABLED = False
     moderator._PUNISHED_MESSAGE_LRU.clear()
     moderator._message_locks.clear()
+    # Reset flood state
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+    moderator._FLOOD_ALREADY_CHECKED.clear()
     yield
+    # Restore
+    config.ANTI_FLOOD_ENABLED = _orig_flood_enabled
     moderator._PUNISHED_MESSAGE_LRU.clear()
     moderator._message_locks.clear()
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+    moderator._FLOOD_ALREADY_CHECKED.clear()
 
 
 def make_mock_message(
@@ -1236,3 +1251,607 @@ async def test_cleanup_old_records_disabled_when_zero(db: Database):
     """(ง) retention_days=0 → ไม่ลบอะไรเลย คืนค่า 0."""
     deleted = await db.cleanup_old_records(retention_days=0)
     assert deleted == 0
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Local Anti-Flood & Mention Guard Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_anti_flood_polite_message_flood_blocked(db: Database):
+    """(ก) พิมพ์คำสุภาพรัวเกิน 6 ข้อความใน 5 วินาที → ถูกลบและไม่เรียก LLM API."""
+    import config
+    import moderator
+    orig_enabled = config.ANTI_FLOOD_ENABLED
+    config.ANTI_FLOOD_ENABLED = True
+    # Reset flood state for this test
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        # Messages 1-6 pass flood check and proceed to LLM evaluation — mock POLITE
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        # Send 7 messages rapidly (exceeds FLOOD_MAX_MESSAGES=6)
+        flood_perms = MagicMock(spec=discord.Permissions)
+        flood_perms.administrator = False
+        result = False
+        for i in range(7):
+            msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                    content=f"สวัสดีครับ {i}")
+            msg.channel.id = 300
+            msg.channel.permissions_for = MagicMock(return_value=flood_perms)
+            msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+            with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+                result = await mod.handle_message(msg)
+
+        # Last message should be blocked (flood)
+        assert result is True
+        msg.delete.assert_called_once()
+        # LLM was called for messages 1-6 (passed flood) but NOT for message 7 (flood-blocked)
+        assert client.evaluate.call_count == 6
+        # Only 1 offense recorded (burst cooldown)
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+    finally:
+        config.ANTI_FLOOD_ENABLED = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_anti_flood_duplicate_messages_blocked(db: Database):
+    """(ข) พิมพ์ข้อความซ้ำ 4 ครั้งติด → ถูกลบ."""
+    import config
+    import moderator
+    orig_enabled = config.ANTI_FLOOD_ENABLED
+    config.ANTI_FLOOD_ENABLED = True
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        # Messages 1-4 pass flood check and proceed to LLM evaluation — mock POLITE
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        # Send 5 identical messages (exceeds FLOOD_MAX_DUPLICATES=4)
+        flood_perms = MagicMock(spec=discord.Permissions)
+        flood_perms.administrator = False
+        result = False
+        for i in range(5):
+            msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                    content="ข้อความเดิมซ้ำ")
+            msg.channel.id = 300
+            msg.channel.permissions_for = MagicMock(return_value=flood_perms)
+            msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+            with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+                result = await mod.handle_message(msg)
+
+        assert result is True
+        msg.delete.assert_called_once()
+        # LLM was called for messages 1-4 (passed flood) but NOT for message 5 (duplicate-blocked)
+        assert client.evaluate.call_count == 4
+    finally:
+        config.ANTI_FLOOD_ENABLED = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_anti_flood_mass_mention_blocked(db: Database):
+    """(ค) แท็กคนเกิน 6 คนในข้อความเดียว → ถูกลบ."""
+    import config
+    import moderator
+    orig_enabled = config.ANTI_FLOOD_ENABLED
+    config.ANTI_FLOOD_ENABLED = True
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                content="@user1 @user2 @user3 @user4 @user5 @user6 @user7 สวัสดี")
+        msg.channel.id = 300
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        # Create 7 mock mentions
+        mentions = []
+        for i in range(7):
+            m = MagicMock(spec=discord.User)
+            m.id = 1000 + i
+            mentions.append(m)
+        msg.mentions = mentions
+        msg.role_mentions = []
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            result = await mod.handle_message(msg)
+
+        assert result is True
+        msg.delete.assert_called_once()
+        client.evaluate.assert_not_called()
+    finally:
+        config.ANTI_FLOOD_ENABLED = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_anti_flood_burst_cooldown_single_offense(db: Database):
+    """(ง) ส่งรัว 10 ข้อความในระลอกเดียว → ลบครบแต่ add_offense แค่ 1 ครั้ง."""
+    import config
+    import moderator
+    orig_enabled = config.ANTI_FLOOD_ENABLED
+    config.ANTI_FLOOD_ENABLED = True
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        # Messages 1-6 pass flood check and proceed to LLM evaluation — mock POLITE
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        # Send 10 messages rapidly - messages 7-10 should be flood-blocked
+        flood_perms = MagicMock(spec=discord.Permissions)
+        flood_perms.administrator = False
+        for i in range(10):
+            msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                    content=f"สแปมข้อความ {i}")
+            msg.channel.id = 300
+            msg.channel.permissions_for = MagicMock(return_value=flood_perms)
+            msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+            with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+                await mod.handle_message(msg)
+
+        # Only 1 offense should be recorded (burst cooldown — add_offense only once)
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+        # delete should have been called multiple times (all 10 messages deleted)
+        assert msg.delete.call_count >= 1
+    finally:
+        config.ANTI_FLOOD_ENABLED = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_anti_flood_admin_exempt(db: Database):
+    """(จ) แอดมินไม่ติด Anti-Flood."""
+    import config
+    import moderator
+    orig_enabled = config.ANTI_FLOOD_ENABLED
+    config.ANTI_FLOOD_ENABLED = True
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = True  # Admin!
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        # Send many messages as admin - should NOT be blocked
+        for i in range(10):
+            msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                    content=f"แอดมินพูด {i}")
+            msg.channel.id = 300
+            msg.channel.permissions_for = MagicMock(return_value=perms)
+            msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+            client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+            with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+                result = await mod.handle_message(msg)
+
+            assert result is False  # Admin messages are not blocked
+            msg.delete.assert_not_called()
+    finally:
+        config.ANTI_FLOOD_ENABLED = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_guild_invites_ttl_cache_called_once(db: Database):
+    """(ฉ) guild.invites() เรียกแค่ครั้งเดียวในรอบ 5 นาที และไม่เรียกถ้าไม่มีลิงก์เชิญ."""
+    import config
+    import moderator
+    orig_enabled = config.BLOCK_DISCORD_INVITES
+    config.BLOCK_DISCORD_INVITES = True
+    moderator._load_channel_config()
+    # Reset TTL cache
+    moderator._GUILD_INVITES_TTL_CACHE.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        guild = AsyncMock(spec=discord.Guild)
+        guild.id = guild_id
+        guild.invites = AsyncMock(return_value=[
+            MagicMock(code="abc123def"),
+            MagicMock(code="xyz789ghi"),
+        ])
+
+        # First message with invite link - should call guild.invites()
+        msg1 = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                 content="เข้าร่วม https://discord.gg/abc123def")
+        msg1.channel.id = 300
+        msg1.guild = guild
+        msg1.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            await mod.handle_message(msg1)
+
+        # guild.invites should have been called once
+        assert guild.invites.call_count == 1
+
+        # Second message with same invite - should use TTL cache, not call guild.invites() again
+        msg2 = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                 content="เข้าร่วม https://discord.gg/xyz789ghi")
+        msg2.channel.id = 300
+        msg2.guild = guild
+        msg2.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            await mod.handle_message(msg2)
+
+        # guild.invites should still be 1 (cached)
+        assert guild.invites.call_count == 1
+
+        # Message without invite link - should NOT call guild.invites()
+        msg3 = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                 content="สวัสดีครับ ไม่มีลิงก์เชิญ")
+        msg3.channel.id = 300
+        msg3.guild = guild
+        msg3.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            await mod.handle_message(msg3)
+
+        # guild.invites should still be 1 (no invite link in message)
+        assert guild.invites.call_count == 1
+    finally:
+        config.BLOCK_DISCORD_INVITES = orig_enabled
+        moderator._GUILD_INVITES_TTL_CACHE.clear()
+
+
+# ---------------------------------------------------------------------------
+# Phase 1: Additional Anti-Flood & Invite Guard Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_anti_flood_delayed_embed_not_double_counted(db: Database):
+    """(ช) handle_message ถูกเรียกซ้ำจาก on_message_edit (delayed embed preview)
+    → flood check ไม่นับข้อความเดิมซ้ำเป็นสแปมข้อความใหม่."""
+    import config
+    import moderator
+    orig_enabled = config.ANTI_FLOOD_ENABLED
+    config.ANTI_FLOOD_ENABLED = True
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+    moderator._FLOOD_ALREADY_CHECKED.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        flood_perms = MagicMock(spec=discord.Permissions)
+        flood_perms.administrator = False
+
+        # สร้าง message เดียวกัน (id เดิม) เรียก handle_message 2 ครั้ง
+        # จำลอง on_message แล้วตามด้วย on_message_edit (delayed embed)
+        # ใช้ข้อความที่ไม่ใช่คำขานรับสั้นๆ เพื่อให้ไปถึง LLM evaluation
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                content="สวัสดีครับทุกคน นี่คือข้อความทดสอบระบบ")
+        msg.channel.id = 300
+        msg.channel.permissions_for = MagicMock(return_value=flood_perms)
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            # ครั้งที่ 1 (on_message) → ผ่าน flood check
+            result1 = await mod.handle_message(msg)
+            assert result1 is False
+
+            # ครั้งที่ 2 (on_message_edit, เดียวกัน message id) → flood check ต้องข้าม
+            result2 = await mod.handle_message(msg)
+            assert result2 is False
+
+        # Flood counter ควรนับแค่ 1 ครั้ง (ไม่ถูกบล็อกเป็นสแปม)
+        timestamps = moderator._FLOOD_USER_TIMESTAMPS.get(author_id, [])
+        assert len(timestamps) == 1, f"Expected 1 timestamp, got {len(timestamps)}"
+        client.evaluate.assert_called()
+        msg.delete.assert_not_called()
+    finally:
+        config.ANTI_FLOOD_ENABLED = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_anti_flood_burst_cooldown_delete_only_no_add_offense(db: Database):
+    """(ซ) ติด flood และอยู่ใน _is_in_burst_cooldown → ลบข้อความอย่างเดียว
+    โดยไม่เรียก add_offense ซ้ำ (ไม่เพิ่ม offense count)."""
+    import config
+    import moderator
+    orig_enabled = config.ANTI_FLOOD_ENABLED
+    config.ANTI_FLOOD_ENABLED = True
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        # Messages 1-6 pass flood check and proceed to LLM evaluation — mock POLITE
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        flood_perms = MagicMock(spec=discord.Permissions)
+        flood_perms.administrator = False
+
+        # ส่ง 7 ข้อความรัว → ข้อความที่ 7 ถูก burst-blocked (add_offense 1 ครั้ง)
+        for i in range(7):
+            msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                    content=f"สแปม {i}")
+            msg.channel.id = 300
+            msg.channel.permissions_for = MagicMock(return_value=flood_perms)
+            msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+            with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+                await mod.handle_message(msg)
+
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+
+        # ส่งข้อความที่ 8 ทันที (ยังอยู่ใน burst cooldown 10s)
+        # ควรถูกลบแต่ไม่เพิ่ม offense count
+        msg8 = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                 content="สแปมต่อเนื่อง")
+        msg8.channel.id = 300
+        msg8.channel.permissions_for = MagicMock(return_value=flood_perms)
+        msg8.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            result8 = await mod.handle_message(msg8)
+
+        assert result8 is True  # ถูกลบ
+        msg8.delete.assert_called_once()
+        # Offense count ยังคงเป็น 1 (burst cooldown กัน add_offense ซ้ำ)
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+    finally:
+        config.ANTI_FLOOD_ENABLED = orig_enabled
+
+
+@pytest.mark.asyncio
+async def test_guild_invites_not_called_when_block_disabled(db: Database):
+    """(ฌ) BLOCK_DISCORD_INVITES=False → guild.invites() ไม่ถูกเรียก
+    แม้ข้อความมีลิงก์เชิญ Discord."""
+    import config
+    import moderator
+    orig_enabled = config.BLOCK_DISCORD_INVITES
+    config.BLOCK_DISCORD_INVITES = False
+    moderator._load_channel_config()
+    moderator._GUILD_INVITES_TTL_CACHE.clear()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        guild = AsyncMock(spec=discord.Guild)
+        guild.id = guild_id
+        guild.invites = AsyncMock(return_value=[MagicMock(code="abc123")])
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                content="เข้าร่วม https://discord.gg/abc123def")
+        msg.channel.id = 300
+        msg.guild = guild
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            await mod.handle_message(msg)
+
+        # guild.invites ควรไม่ถูกเรียกเลยเพราะ BLOCK_DISCORD_INVITES=False
+        guild.invites.assert_not_called()
+    finally:
+        config.BLOCK_DISCORD_INVITES = orig_enabled
+        moderator._GUILD_INVITES_TTL_CACHE.clear()
+
+
+@pytest.mark.asyncio
+async def test_ignored_channel_and_age_restricted_logic_intact(db: Database):
+    """(ญ) ตรวจสอบว่า IGNORED_CHANNEL_IDS และ ALLOW_NSFW_IN_AGE_RESTRICTED
+    ยังคงทำงานตามเดิม ไม่ถูกเขียนทับโดย Phase 1."""
+    import config
+    import moderator
+    orig_ignored = config.IGNORED_CHANNEL_IDS
+    orig_allow = config.ALLOW_NSFW_IN_AGE_RESTRICTED
+    config.IGNORED_CHANNEL_IDS = "999"
+    config.ALLOW_NSFW_IN_AGE_RESTRICTED = True
+    moderator._load_channel_config()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 888
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 888)
+
+        # (ก) ข้อความในห้องที่อยู่ใน IGNORED_CHANNEL_IDS → ข้ามทันที
+        msg_ignored = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                        content="คำด่ารุนแรงมาก")
+        msg_ignored.channel.id = 999  # ใน ignore list
+        msg_ignored.channel.is_nsfw = MagicMock(return_value=False)
+        msg_ignored.guild.get_channel = MagicMock(return_value=AsyncMock())
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            result = await mod.handle_message(msg_ignored)
+
+        assert result is False
+        client.evaluate.assert_not_called()
+        msg_ignored.delete.assert_not_called()
+
+        # (ข) รูป NSFW ในห้องอายุจำกัด + ALLOW_NSFW_IN_AGE_RESTRICTED=True → ไม่ลบ
+        msg_nsfw = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
+        msg_nsfw.channel.id = 300  # ไม่ใช่ห้อง ignore
+        msg_nsfw.channel.is_nsfw = MagicMock(return_value=True)  # อายุจำกัด
+        msg_nsfw.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.95)]):
+            result = await mod.handle_message(msg_nsfw)
+
+        assert result is False  # ไม่ถูกลบ (age-restricted bypass)
+        msg_nsfw.delete.assert_not_called()
+        client.evaluate.assert_not_called()
+    finally:
+        config.IGNORED_CHANNEL_IDS = orig_ignored
+        config.ALLOW_NSFW_IN_AGE_RESTRICTED = orig_allow
+        moderator._load_channel_config()

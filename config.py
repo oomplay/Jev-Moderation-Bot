@@ -96,6 +96,21 @@ INVITE_ALLOWED_CHANNEL_IDS: str = os.environ.get("INVITE_ALLOWED_CHANNEL_IDS", "
 # Set to 0 to disable automatic cleanup.
 DB_MESSAGE_RETENTION_DAYS: int = int(os.environ.get("DB_MESSAGE_RETENTION_DAYS", "30"))
 
+# ---------------------------------------------------------------------------
+# Local Anti-Flood & Mention Guard — ป้องกันการปั๊มแชทและแท็กมั่ว (ค่า API = 0)
+# ---------------------------------------------------------------------------
+# เปิด/ปิดระบบป้องกัน flooding (default: true)
+ANTI_FLOOD_ENABLED: bool = os.environ.get("ANTI_FLOOD_ENABLED", "true").lower() == "true"
+# สูงสุด N ข้อความภายในหน้าต่างเวลา FLOOD_WINDOW_SECONDS วินาที (เกิน = ถือว่าสแปม)
+FLOOD_MAX_MESSAGES: int = int(os.environ.get("FLOOD_MAX_MESSAGES", "6"))
+FLOOD_WINDOW_SECONDS: int = int(os.environ.get("FLOOD_WINDOW_SECONDS", "5"))
+# สูงสุด N ข้อความที่มีเนื้อหาซ้ำกันติดกันภายใน 15 วินาที (เกิน = ถือว่าปั๊มคำเดิม)
+FLOOD_MAX_DUPLICATES: int = int(os.environ.get("FLOOD_MAX_DUPLICATES", "4"))
+# สูงสุดจำนวน mentions (user + role) ที่ไม่ซ้ำกันใน 1 ข้อความ (เกิน = mass mention)
+MAX_MENTIONS_PER_MESSAGE: int = int(os.environ.get("MAX_MENTIONS_PER_MESSAGE", "6"))
+# ระยะเวลาระลอกสแปมที่นับ add_offense เพียง 1 ครั้ง (วินาที) — กันใบเหลืองซ้อนทับ
+FLOOD_BURST_COOLDOWN_SECONDS: int = int(os.environ.get("FLOOD_BURST_COOLDOWN_SECONDS", "10"))
+
 
 @dataclass
 class ProviderConfig:

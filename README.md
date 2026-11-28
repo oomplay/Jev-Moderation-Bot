@@ -21,6 +21,7 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | **Dynamic False-Flag Learning** | Pardoned messages become server-specific safe precedents for future AI checks |
 | **User Profiling (`/profile`)** | Scores members on scam risk, spamminess, toxicity, helpfulness, and noobness |
 | **Mod Log Actions** | 1-click Pardon/Ban buttons in `#mod-log` with two-step admin confirmation |
+| **Local Anti-Flood & Mention Guard** | Zero-API flood/duplicate/mass-mention detection with burst cooldown (delete-only on repeat spam) |
 
 ---
 
@@ -256,6 +257,37 @@ When `ALLOW_NSFW_IN_AGE_RESTRICTED=true` and a Discord channel is marked Age-Res
 ### Invite Allowed Channels
 
 Channels listed in `INVITE_ALLOWED_CHANNEL_IDS` allow Discord invite links (`discord.gg`, etc.) even when `BLOCK_DISCORD_INVITES=true`. Additionally, administrators and invites from the same server (checked via `guild.invites()`) are never blocked.
+
+### Local Anti-Flood & Mention Guard (Phase 1)
+
+Zero-API-cost local protection against chat flooding, duplicate messages, and mass mentions. Checked **before** Local URL Guard and Local Pre-filter — no LLM API calls are made.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `ANTI_FLOOD_ENABLED` | `true` | Enable/disable anti-flood protection |
+| `FLOOD_MAX_MESSAGES` | `6` | Max messages per `FLOOD_WINDOW_SECONDS` before flagged as flood |
+| `FLOOD_WINDOW_SECONDS` | `5` | Time window (seconds) for message count flood check |
+| `FLOOD_MAX_DUPLICATES` | `4` | Max identical messages within 15s before flagged as duplicate spam |
+| `MAX_MENTIONS_PER_MESSAGE` | `6` | Max unique user+role mentions in a single message |
+| `FLOOD_BURST_COOLDOWN_SECONDS` | `10` | Cooldown period — `add_offense` recorded only once per burst |
+
+**Behavior:**
+- **Flood**: User sends more than `FLOOD_MAX_MESSAGES` within `FLOOD_WINDOW_SECONDS` → message deleted, Thai warning DM sent, mod-log alert posted.
+- **Duplicate**: Same content repeated `FLOOD_MAX_DUPLICATES`+ times within 15s → message deleted.
+- **Mass Mention**: More than `MAX_MENTIONS_PER_MESSAGE` unique mentions in one message → message deleted.
+- **Administrators** are exempt from all anti-flood checks.
+- **Burst cooldown**: After the first flood block, subsequent spam messages within `FLOOD_BURST_COOLDOWN_SECONDS` are deleted silently (no additional `add_offense`, no duplicate offense records) to prevent stacking punishments.
+- **Delayed embed preview**: When `on_message_edit` re-invokes `handle_message` for the same message ID (e.g., Discord populates embeds after `on_message`), the flood check is skipped to avoid double-counting the same message as spam.
+
+**Example `.env`:**
+```env
+ANTI_FLOOD_ENABLED=true
+FLOOD_MAX_MESSAGES=6
+FLOOD_WINDOW_SECONDS=5
+FLOOD_MAX_DUPLICATES=4
+MAX_MENTIONS_PER_MESSAGE=6
+FLOOD_BURST_COOLDOWN_SECONDS=10
+```
 
 ### Auto DB Retention Cleanup
 

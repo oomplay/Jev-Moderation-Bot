@@ -613,39 +613,44 @@ class TestLocalURLGuard:
             d.strip().lower() for d in config.BLOCKED_DOMAINS.split(",") if d.strip()
         }
 
-    def test_extract_blocked_url_blocked_domain(self):
+    @pytest.mark.asyncio
+    async def test_extract_blocked_url_blocked_domain(self):
         from moderator import _extract_blocked_url
         msg = MagicMock()
         msg.content = "ดูเว็บนี้สิ http://banned-18plus.com/video"
-        result = _extract_blocked_url(msg)
+        result = await _extract_blocked_url(msg)
         assert result == "http://banned-18plus.com/video"
 
-    def test_extract_blocked_url_subdomain_match(self):
+    @pytest.mark.asyncio
+    async def test_extract_blocked_url_subdomain_match(self):
         from moderator import _extract_blocked_url
         msg = MagicMock()
         msg.content = "ดูสิ http://evil.subdomain.scam-site.com/phish"
-        result = _extract_blocked_url(msg)
+        result = await _extract_blocked_url(msg)
         assert result == "http://evil.subdomain.scam-site.com/phish"
 
-    def test_extract_blocked_url_discord_invite(self):
+    @pytest.mark.asyncio
+    async def test_extract_blocked_url_discord_invite(self):
         from moderator import _extract_blocked_url
         msg = MagicMock()
         msg.content = "เข้าร่วมเซิร์ฟ https://discord.gg/abc123def"
-        result = _extract_blocked_url(msg)
+        result = await _extract_blocked_url(msg)
         assert result == "https://discord.gg/abc123def"
 
-    def test_extract_blocked_url_no_match(self):
+    @pytest.mark.asyncio
+    async def test_extract_blocked_url_no_match(self):
         from moderator import _extract_blocked_url
         msg = MagicMock()
         msg.content = "ดูวิดีโอ https://youtube.com/watch?v=abc123"
-        result = _extract_blocked_url(msg)
+        result = await _extract_blocked_url(msg)
         assert result is None
 
-    def test_extract_blocked_url_no_urls(self):
+    @pytest.mark.asyncio
+    async def test_extract_blocked_url_no_urls(self):
         from moderator import _extract_blocked_url
         msg = MagicMock()
         msg.content = "สวัสดีครับทุกคน ไม่มีลิงก์ใดๆ"
-        result = _extract_blocked_url(msg)
+        result = await _extract_blocked_url(msg)
         assert result is None
 
 

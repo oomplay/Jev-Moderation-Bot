@@ -103,6 +103,11 @@ _IGNORED_CHANNEL_SET: set[int] = set()
 # Channel IDs where Discord invite links are allowed
 _INVITE_ALLOWED_CHANNEL_SET: set[int] = set()
 
+# Message IDs already passed through anti-flood check (prevents double-counting
+# when handle_message is re-invoked via on_message_edit delayed embed preview).
+_FLOOD_ALREADY_CHECKED: "set[int]" = set()
+_FLOOD_CHECKED_MAX = 1024
+
 
 def _load_channel_config() -> None:
     """Load IGNORED_CHANNEL_IDS and INVITE_ALLOWED_CHANNEL_IDS from config into module sets.
@@ -129,6 +134,52 @@ def _load_channel_config() -> None:
 
 # Load channel config at module import time
 _load_channel_config()
+
+
+# ---------------------------------------------------------------------------
+# Local Anti-Flood & Mention Guard state (LRU-bounded to prevent memory leak)
+# ---------------------------------------------------------------------------
+_FLOOD_USER_TIMESTAMPS: "dict[int, list[float]]" = {}
+_FLOOD_USER_CONTENT: "dict[int, list[tuple[float, str]]]" = {}
+_FLOOD_BURST_LAST_OFFENSE: "dict[int, float]" = {}
+_GUILD_INVITES_TTL_CACHE: "dict[int, tuple[set[str], float]]" = {}
+_GUILD_INVITES_TTL_SECONDS = 300
+_FLOOD_MAX_USERS = 5000
+_GUILD_INVITES_MAX = 500
+
+
+def _flood_prune_if_needed() -> None:
+    if len(_FLOOD_USER_TIMESTAMPS) > _FLOOD_MAX_USERS:
+        keys_to_remove = list(_FLOOD_USER_TIMESTAMPS.keys())[: len(_FLOOD_USER_TIMESTAMPS) // 2]
+        for k in keys_to_remove:
+            _FLOOD_USER_TIMESTAMPS.pop(k, None)
+            _FLOOD_USER_CONTENT.pop(k, None)
+            _FLOOD_BURST_LAST_OFFENSE.pop(k, None)
+    if len(_FLOOD_ALREADY_CHECKED) > _FLOOD_CHECKED_MAX:
+        # Drop half of the oldest entries (set is unordered, so pop arbitrary items)
+        to_remove = list(_FLOOD_ALREADY_CHECKED)[: len(_FLOOD_ALREADY_CHECKED) // 2]
+        for k in to_remove:
+            _FLOOD_ALREADY_CHECKED.discard(k)
+
+
+def _guild_invites_get(guild_id: int) -> Optional[set[str]]:
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    entry = _GUILD_INVITES_TTL_CACHE.get(guild_id)
+    if entry is None:
+        return None
+    codes, expiry = entry
+    if now > expiry:
+        _GUILD_INVITES_TTL_CACHE.pop(guild_id, None)
+        return None
+    return codes
+
+
+def _guild_invites_put(guild_id: int, codes: set[str]) -> None:
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    if len(_GUILD_INVITES_TTL_CACHE) >= _GUILD_INVITES_MAX:
+        oldest_key = next(iter(_GUILD_INVITES_TTL_CACHE))
+        _GUILD_INVITES_TTL_CACHE.pop(oldest_key, None)
+    _GUILD_INVITES_TTL_CACHE[guild_id] = (codes, now + _GUILD_INVITES_TTL_SECONDS)
 
 
 def _is_locally_safe_content(content: str) -> bool:
@@ -161,12 +212,78 @@ def _is_locally_safe_content(content: str) -> bool:
     return False
 
 
-def _extract_blocked_url(
+async def _check_anti_flood(
+    message: discord.Message,
+    author_permissions: Optional[discord.Permissions] = None,
+) -> Optional[str]:
+    """ตรวจจับการปั๊มแชท / ข้อความซ้ำ / แท็กมั่ว (Local Anti-Flood & Mention Guard).
+
+    คืนค่าเหตุผลที่ถูกบล็อก (สตริง) หรือ None ถ้าผ่าน.
+    ตรวจสอบ:
+      1. Flood: ส่งข้อความเกิน FLOOD_MAX_MESSAGES ภายใน FLOOD_WINDOW_SECONDS วินาที
+      2. Duplicate: ส่งข้อความเนื้อหาซ้ำเกิน FLOOD_MAX_DUPLICATES ครั้งติดกันภายใน 15s
+      3. Mass Mention: mentions (user + role) เกิน MAX_MENTIONS_PER_MESSAGE ในข้อความเดียว
+
+    ผู้ดูแลระบบ (administrator) ได้รับการยกเว้น.
+    """
+    if not _config.ANTI_FLOOD_ENABLED:
+        return None
+
+    # Skip admins (check is True to avoid MagicMock truthiness issues)
+    if author_permissions is not None and author_permissions.administrator is True:
+        return None
+
+    user_id = message.author.id
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    content = (message.content or "").strip()
+
+    # --- Flood: message count within window ---
+    timestamps = _FLOOD_USER_TIMESTAMPS.get(user_id, [])
+    window_start = now - _config.FLOOD_WINDOW_SECONDS
+    timestamps = [t for t in timestamps if t > window_start]
+    timestamps.append(now)
+    _FLOOD_USER_TIMESTAMPS[user_id] = timestamps
+    _flood_prune_if_needed()
+
+    if len(timestamps) > _config.FLOOD_MAX_MESSAGES:
+        return f"ส่งข้อความรัวเกินกำหนด ({len(timestamps)} ข้อความใน {_config.FLOOD_WINDOW_SECONDS} วินาที)"
+
+    # --- Duplicate: same content repeated within 15s ---
+    content_history = _FLOOD_USER_CONTENT.get(user_id, [])
+    dup_window_start = now - 15.0
+    content_history = [(t, c) for t, c in content_history if t > dup_window_start]
+    same_content_count = sum(1 for _, c in content_history if c == content)
+    content_history.append((now, content))
+    _FLOOD_USER_CONTENT[user_id] = content_history
+
+    if same_content_count >= _config.FLOOD_MAX_DUPLICATES:
+        return f"ส่งข้อความซ้ำกันเกินกำหนด ({same_content_count + 1} ครั้งติดกันภายใน 15 วินาที)"
+
+    # --- Mass Mention: unique user + role mentions in single message ---
+    mention_count = len(message.mentions) + len(message.role_mentions)
+    if mention_count > _config.MAX_MENTIONS_PER_MESSAGE:
+        return f"แท็กสมาชิก/บทบาทเกินกำหนด ({mention_count} รายการในข้อความเดียว)"
+
+    return None
+
+
+def _is_in_burst_cooldown(user_id: int) -> bool:
+    """ตรวจสอบว่าผู้ใช้ยังอยู่ในช่วง burst cooldown (10s) หรือไม่."""
+    now = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    last_offense = _FLOOD_BURST_LAST_OFFENSE.get(user_id, 0.0)
+    return (now - last_offense) < _config.FLOOD_BURST_COOLDOWN_SECONDS
+
+
+def _mark_burst_offense(user_id: int) -> None:
+    """บันทึกเวลาที่ผู้ใช้ถูกลงโทษล่าสุดสำหรับ burst cooldown."""
+    _FLOOD_BURST_LAST_OFFENSE[user_id] = datetime.datetime.now(datetime.timezone.utc).timestamp()
+
+
+async def _extract_blocked_url(
     message: discord.Message,
     channel_id: Optional[int] = None,
     guild: Optional[discord.Guild] = None,
     author_permissions: Optional[discord.Permissions] = None,
-    guild_invites_cache: Optional[set[str]] = None,
 ) -> Optional[str]:
     """ตรวจสอบว่าข้อความมีลิงก์ที่ตรงกับกฎบล็อกในเครื่องหรือไม่.
 
@@ -176,14 +293,13 @@ def _extract_blocked_url(
       2. Discord invite links (ถ้า BLOCK_DISCORD_INVITES=true)
          - ยกเว้นห้องใน INVITE_ALLOWED_CHANNEL_IDS
          - ยกเว้นแอดมินโพสต์
-         - ยกเว้นลิงก์เชิญของเซิร์ฟเวอร์ตัวเอง (ตรวจจาก guild.invites())
+         - ยกเว้นลิงก์เชิญของเซิร์ฟเวอร์ตัวเอง (ตรวจจาก TTL cache ของ guild.invites())
 
     Args:
         message: Discord message object.
         channel_id: Override channel ID (defaults to message.channel.id).
-        guild: Guild object for checking same-server invites.
+        guild: Guild object for fetching same-server invites (cached TTL 5 min).
         author_permissions: Author's permissions in the channel (for admin check).
-        guild_invites_cache: Pre-fetched set of invite codes from this guild.
     """
     content = message.content or ""
     urls = _URL_RE.findall(content)
@@ -201,6 +317,20 @@ def _extract_blocked_url(
 
     # Check if author is administrator
     author_is_admin = bool(author_permissions and author_permissions.administrator)
+
+    # Pre-fetch guild invites from TTL cache (only if BLOCK_DISCORD_INVITES is on)
+    # Only call guild.invites() on cache miss AND when message has invite-like URL — avoids Discord API rate limit
+    guild_invites_codes: Optional[set[str]] = None
+    has_invite_link = bool(_DISCORD_INVITE_RE.search(content))
+    if _config.BLOCK_DISCORD_INVITES and guild is not None and has_invite_link:
+        guild_invites_codes = _guild_invites_get(guild.id)
+        if guild_invites_codes is None:
+            try:
+                guild_invites = await guild.invites()
+                guild_invites_codes = {invite.code for invite in guild_invites if invite.code}
+                _guild_invites_put(guild.id, guild_invites_codes)
+            except Exception as exc:
+                logger.debug("Could not fetch guild invites for same-server bypass: %s", exc)
 
     for url in urls:
         try:
@@ -223,10 +353,10 @@ def _extract_blocked_url(
             # Skip blocking if author is administrator
             if author_is_admin:
                 continue
-            # Skip blocking if invite is from the same guild (checked via guild.invites())
-            if guild is not None and guild_invites_cache is not None:
+            # Skip blocking if invite is from the same guild (checked via TTL cache)
+            if guild_invites_codes is not None:
                 invite_code = _extract_invite_code(url)
-                if invite_code and invite_code in guild_invites_cache:
+                if invite_code and invite_code in guild_invites_codes:
                     continue
             return url
 
@@ -871,6 +1001,106 @@ class MessageModerator:
                     except Exception as exc:
                         logger.warning("Could not send URL block alert to mod-log: %s", exc)
 
+    async def _record_flood_offense(
+        self,
+        message: discord.Message,
+        guild: discord.Guild,
+        settings: GuildSettings,
+        reason: str,
+    ) -> None:
+        """บันทึก offense ลง database สำหรับ anti-flood violation."""
+        await self.db.record_offense(
+            guild_id=guild.id,
+            user_id=message.author.id,
+            channel_id=message.channel.id,
+            message_content=message.content,
+            state_summary=f"Anti-Flood Guard: {reason}",
+            classification="SEVERE_TOXIC",
+            confidence=1.0,
+            noul=1.0,
+            action_taken="FLOOD_BLOCK_DELETE",
+        )
+
+    async def _execute_flood_block_action(
+        self,
+        message: discord.Message,
+        guild: discord.Guild,
+        settings: GuildSettings,
+        reason: str,
+        is_duplicate: bool = False,
+    ) -> None:
+        """จัดการเมื่อตรวจพบ anti-flood violation (ลบข้อความ + เตือน + mod-log).
+
+        บันทึก add_offense เพียง 1 ครั้งต่อ burst cooldown (10 วินาที)
+        เพื่อกันใบเหลืองซ้อนทับเมื่อผู้ใช้สแปมรัวๆ
+        """
+        user_id = message.author.id
+        already_in_cooldown = _is_in_burst_cooldown(user_id)
+
+        try:
+            await message.delete()
+        except (discord.Forbidden, discord.NotFound):
+            logger.warning("Could not delete flood-spam message %s", message.id)
+
+        # Build DM content
+        dm_body = (
+            f"## 🛡️ ข้อความของคุณถูกลบใน {guild.name}\\n\\n"
+            f"⚠️ **สาเหตุ**: {reason}\\n\\n"
+            f"หากคุณคิดว่าเกิดจากความผิดพลาด โปรดติดต่อผู้ดูแลระบบเซิร์ฟเวอร์"
+        )
+        dm_container = create_container(
+            body=dm_body,
+            accent_color=0xED4245,
+            footer_text=f"เซิร์ฟเวอร์: {guild.name} • Anti-Flood Guard",
+        )
+
+        # ส่ง DM เฉพาะครั้งแรกของระลอกสแปม (กันสแปม DM ซ้อน)
+        if isinstance(message.author, discord.Member) and not already_in_cooldown:
+            await send_user_dm(message.author, dm_container)
+
+        # บันทึก add_offense เพียง 1 ครั้งต่อ burst cooldown
+        if not already_in_cooldown:
+            _mark_burst_offense(user_id)
+            await self._record_flood_offense(message, guild, settings, reason)
+
+        # Mod-log channel (เฉพาะครั้งแรกของระลอกสแปม)
+        if settings.mod_log_channel_id and not already_in_cooldown:
+            mod_channel = guild.get_channel(settings.mod_log_channel_id)
+            if mod_channel and isinstance(mod_channel, discord.TextChannel):
+                bot_member = guild.me
+                perms = mod_channel.permissions_for(bot_member)
+                if perms.view_channel and perms.send_messages:
+                    action_label = "ข้อความซ้ำ" if is_duplicate else "สแปมข้อความรัว"
+                    alert_body = (
+                        f"## 🛡️ TypeSafe Moderation Alert — Anti-Flood Guard\\n"
+                        f"• **User**: {message.author.mention} (`{message.author.id}`)\\n"
+                        f"• **Channel**: {message.channel.mention}\\n"
+                        f"• **Action**: FLOOD_BLOCK_DELETE (Local Anti-Flood — no LLM API)\\n"
+                        f"• **เหตุผล**: {reason}\\n\\n"
+                        f"**Message Content**:\\n```{message.content.replace('```', '')[:500]}```\\n"
+                    )
+                    alert_container = create_container(
+                        body=alert_body,
+                        accent_color=0xED4245,
+                        footer_text="TypeSafe Jev System One • Anti-Flood Guard",
+                    )
+                    action_view = ModLogActionView(
+                        offense_id=0,
+                        user_id=message.author.id,
+                        guild_id=guild.id,
+                        container=alert_container,
+                        db=self.db,
+                    )
+                    try:
+                        await mod_channel.send(view=action_view)
+                    except Exception as exc:
+                        logger.warning("Could not send flood alert to mod-log: %s", exc)
+
+        if already_in_cooldown:
+            logger.debug(
+                "User %s in burst cooldown — deleted spam message silently (no add_offense)", user_id
+            )
+
     async def handle_message(self, message: discord.Message) -> bool:
         """Process a message through the moderation pipeline.
 
@@ -950,28 +1180,42 @@ class MessageModerator:
         guild = message.guild
         settings = await self.db.get_guild_settings(guild.id)
 
+        # 2c. Local Anti-Flood & Mention Guard (ค่า API = 0) — ตรวจก่อน URL Guard / Pre-filter
+        # Skip flood re-check if this message ID was already processed (e.g. delayed
+        # embed preview re-invokes handle_message via on_message_edit). Without this
+        # guard, the same message would increment the flood counter twice and could
+        # be falsely flagged as spam.
+        channel_perms = message.channel.permissions_for(message.author) if hasattr(message.channel, "permissions_for") else None
+        if message.id not in _FLOOD_ALREADY_CHECKED:
+            flood_reason = await _check_anti_flood(message, channel_perms)
+            if flood_reason:
+                logger.warning(
+                    "Anti-Flood blocked message %s in guild %s: %s",
+                    message.id,
+                    guild.id,
+                    flood_reason,
+                )
+                is_duplicate = "ซ้ำ" in flood_reason
+                await self._execute_flood_block_action(message, guild, settings, flood_reason, is_duplicate)
+                await _mark_message_punished(message.id)
+                return True
+            # Mark as checked only when flood check passes (no block). Punished
+            # messages are already tracked by _PUNISHED_MESSAGE_LRU mid-air dedup.
+            _FLOOD_ALREADY_CHECKED.add(message.id)
+            _flood_prune_if_needed()
+
         # 3. STRICT: skip messages in mod_log_channel_id channel (before OCR and API)
         if settings.mod_log_channel_id and message.channel.id == settings.mod_log_channel_id:
             logger.debug("Skip moderation — message is in mod-log channel %s", message.channel.id)
             return False
 
         # 3b. Local URL Guard — blocked domains / Discord invites (no LLM API cost)
-        # Pre-fetch guild invites for same-server invite bypass
-        guild_invites_cache: set[str] = set()
-        if _config.BLOCK_DISCORD_INVITES:
-            try:
-                guild_invites = await guild.invites()
-                guild_invites_cache = {invite.code for invite in guild_invites if invite.code}
-            except Exception as exc:
-                logger.debug("Could not fetch guild invites for same-server bypass: %s", exc)
-
         channel_perms = message.channel.permissions_for(message.author) if hasattr(message.channel, "permissions_for") else None
-        blocked_url = _extract_blocked_url(
+        blocked_url = await _extract_blocked_url(
             message,
             channel_id=effective_channel_id,
             guild=guild,
             author_permissions=channel_perms,
-            guild_invites_cache=guild_invites_cache,
         )
         if blocked_url:
             logger.warning(
