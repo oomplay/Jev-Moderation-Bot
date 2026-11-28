@@ -64,6 +64,22 @@ OCR_QUEUE_TIMEOUT: float = float(os.environ.get("OCR_QUEUE_TIMEOUT", "5.0"))
 OCR_USER_RATE_LIMIT: int = int(os.environ.get("OCR_USER_RATE_LIMIT", "3"))
 OCR_USER_RATE_WINDOW: float = float(os.environ.get("OCR_USER_RATE_WINDOW", "30.0"))
 
+# ---------------------------------------------------------------------------
+# Video Moderation (Phase 2) — Ultra-low-RAM disk-streaming architecture
+# ---------------------------------------------------------------------------
+# เปิด/ปิดการตรวจสอบวิดีโอแนบ (default: true)
+VIDEO_MODERATION_ENABLED: bool = os.environ.get("VIDEO_MODERATION_ENABLED", "true").lower() == "true"
+# ขนาดไฟล์วิดีโอสูงสุดที่อนุญาต (MB) — เกินกว่านี้ตัดทิ้งทันที
+MAX_VIDEO_SIZE_MB: int = int(os.environ.get("MAX_VIDEO_SIZE_MB", "12"))
+# จำนวนเฟรมตัวอย่างจากวิดีโอ (เช่น ตำแหน่ง 15%, 50%, 85%)
+VIDEO_SAMPLE_FRAMES: int = int(os.environ.get("VIDEO_SAMPLE_FRAMES", "3"))
+
+# เปิด/ปิดการตรวจสอบสติกเกอร์ (default: true)
+STICKER_MODERATION_ENABLED: bool = os.environ.get("STICKER_MODERATION_ENABLED", "true").lower() == "true"
+
+# โฟลเดอร์พักไฟล์สื่อชั่วคราวบน Data Disk (ไม่แตะ /tmp ของ Container)
+MEDIA_TEMP_DIR: str = os.environ.get("MEDIA_TEMP_DIR", ".media_tmp")
+
 # NSFW / Suggestive Image Detection (Lightweight INT8 ONNX on CPU)
 ENABLE_NSFW_DETECTION: bool = os.environ.get("ENABLE_NSFW_DETECTION", "true").lower() == "true"
 NSFW_THRESHOLD: float = float(os.environ.get("NSFW_THRESHOLD", "0.60"))

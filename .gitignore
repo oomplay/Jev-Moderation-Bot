@@ -15,6 +15,9 @@ myenv
 # Local OCR model cache (OpenThai 2.1 — never commit model weights to public repo)
 .models/
 
+# Media temp directory (Phase 2 — disk-streaming video/sticker files)
+.media_tmp/
+
 # Database
 *.db
 *.db-journal

@@ -24,13 +24,24 @@ from discord import ui
 from config import (
     ENABLE_PROFILER,
     ENABLE_NSFW_DETECTION,
+    ENABLE_IMAGE_MODERATION,
+    MAX_VIDEO_SIZE_MB,
+    MEDIA_TEMP_DIR,
     NSFW_THRESHOLD,
     NSFW_SEVERE_THRESHOLD,
     NSFW_GRAY_ZONE_LOW,
+    STICKER_MODERATION_ENABLED,
+    VIDEO_MODERATION_ENABLED,
+    VIDEO_SAMPLE_FRAMES,
 )
 import config as _config
 from database import Database, GuildSettings, db_instance
-from media_utils import extract_media_from_message
+from media_utils import (
+    extract_media_from_message,
+    extract_video_from_message,
+    extract_sticker_names,
+    _init_media_temp_dir,
+)
 from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
 from container import create_container, create_container_view
 
@@ -405,6 +416,8 @@ def build_state_summary(
     recent_false_flags: Optional[List[str]] = None,
     ocr_text: Optional[str] = None,
     embed_text: Optional[str] = None,
+    sticker_names: Optional[List[str]] = None,
+    video_ocr_text: Optional[str] = None,
 ) -> str:
     """Build a structured state string for TypeSafe AI evaluation."""
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -434,14 +447,20 @@ def build_state_summary(
     # embed text from link previews (title/description)
     if embed_text:
         state_lines.append(f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {embed_text}")
+    # sticker names
+    if sticker_names:
+        state_lines.append(f"[สติกเกอร์ที่แนบ]: {', '.join(sticker_names)}")
     # OCR text from images
     if ocr_text:
         state_lines.append(f"[ข้อความที่ระบบ OCR อ่านได้จากรูปภาพ/GIF ที่ผู้ใช้ส่ง]: {ocr_text}")
+    # OCR text from video frames
+    if video_ocr_text:
+        state_lines.append(f"[ข้อความจากวิดีโอ]: {video_ocr_text}")
     # message content (typed text)
     if message.content.strip():
         state_lines.append(message.content)
     # default when nothing at all
-    if not embed_text and not ocr_text and not message.content.strip():
+    if not embed_text and not sticker_names and not ocr_text and not video_ocr_text and not message.content.strip():
         state_lines.append("[ไม่มีข้อความและไม่มีสื่อภาพประกอบ]")
 
     return "\n".join(state_lines)
@@ -818,6 +837,8 @@ class MessageModerator:
         message: discord.Message,
         settings: GuildSettings,
         precomputed_ocr_results: Optional[List[Tuple[str, float]]] = None,
+        sticker_names: Optional[List[str]] = None,
+        video_ocr_text: Optional[str] = None,
     ) -> Tuple[Optional[TypeSafeEvaluationResponse], Optional[str], Optional[List[str]], float]:
         """Call TypeSafe Jev System One with dynamic in-context precedents.
 
@@ -877,6 +898,8 @@ class MessageModerator:
             recent_false_flags,
             ocr_text=combined_ocr_text,
             embed_text=embed_text,
+            sticker_names=sticker_names,
+            video_ocr_text=video_ocr_text,
         )
 
         choice_criteria: Dict[str, Any] = {
@@ -1130,6 +1153,8 @@ class MessageModerator:
         state_summary = ""
         ocr_texts: Optional[List[str]] = []
         max_unsafe_score = 0.0
+        video_ocr_results: Optional[List[Tuple[str, float]]] = None
+        sticker_names: List[str] = []
 
         has_text = False
         has_ocr_text = False
@@ -1227,6 +1252,33 @@ class MessageModerator:
             await self._execute_url_block_action(message, guild, settings, blocked_url)
             await _mark_message_punished(message.id)
             return True
+
+        # ------------------------------------------------------------------
+        # Phase 2: Video & Sticker Moderation (disk-streaming, ultra-low-RAM)
+        # ตรวจสอบวิดีโอแนบและสติกเกอร์ก่อนเรียก LLM API
+        # ------------------------------------------------------------------
+        # Process video attachments (disk-streaming, Semaphore(1))
+        if ENABLE_IMAGE_MODERATION and VIDEO_MODERATION_ENABLED:
+            video_ocr_results = await extract_video_from_message(
+                message,
+                timeout=5.0,
+                max_size_mb=MAX_VIDEO_SIZE_MB,
+                user_id=message.author.id,
+            )
+            if video_ocr_results:
+                combined_video_text = " ".join(t for t, _ in video_ocr_results if t).strip()
+                max_video_unsafe = max((u for _, u in video_ocr_results), default=0.0)
+                if max_video_unsafe > max_unsafe_score:
+                    max_unsafe_score = max_video_unsafe
+                if combined_video_text:
+                    ocr_texts = ocr_texts or []
+                    ocr_texts.append(combined_video_text)
+
+        # Process stickers (extract names for context, scan images via normal pipeline)
+        if STICKER_MODERATION_ENABLED:
+            sticker_names = extract_sticker_names(message)
+            # Sticker images are already processed by extract_media_from_message
+            # (sticker URLs go through the same image OCR+NSFW pipeline)
 
         # 4. Local pre-filter: safe short content never calls API (saves quota)
         if message.content.strip() and _is_locally_safe_content(message.content):
@@ -1337,8 +1389,16 @@ class MessageModerator:
 
             # Extract embed text for state_summary even in NSFW fast-path
             embed_text = _extract_embed_text(message)
+            parts = []
             if embed_text:
-                state_summary = f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {embed_text}\n[ไม่มีข้อความพิมพ์ในข้อความ]"
+                parts.append(f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {embed_text}")
+            if sticker_names:
+                parts.append(f"[สติกเกอร์ที่แนบ]: {', '.join(sticker_names)}")
+            video_text = " ".join(t for t, _ in (video_ocr_results or []) if t).strip()
+            if video_text:
+                parts.append(f"[ข้อความจากวิดีโอ]: {video_text}")
+            if parts:
+                state_summary = "\n".join(parts) + "\n[ไม่มีข้อความพิมพ์ในข้อความ]"
             else:
                 state_summary = "[ไม่มีข้อความและไม่มีสื่อภาพประกอบ]"
 
@@ -1349,8 +1409,14 @@ class MessageModerator:
 
             # 5. Evaluate with TypeSafe AI inside try/except block
             try:
+                # Combine video OCR text
+                video_ocr_text = " ".join(t for t, _ in (video_ocr_results or []) if t).strip()
+
                 response, state_summary, ocr_texts_from_api, _ = await self.evaluate_message(
-                    message, settings, precomputed_ocr_results=ocr_results
+                    message, settings,
+                    precomputed_ocr_results=ocr_results,
+                    sticker_names=sticker_names,
+                    video_ocr_text=video_ocr_text,
                 )
                 ocr_texts = ocr_texts_from_api or []
             except Exception as exc:
@@ -1361,11 +1427,12 @@ class MessageModerator:
             if not response:
                 return False
 
-            # Allow messages with no text but with OCR text or embed text to proceed through moderation
+            # Allow messages with no text but with OCR text, video OCR, sticker names, or embed text to proceed
             has_text = bool(message.content and message.content.strip())
             has_ocr_text = bool(ocr_texts and any(t.strip() for t in ocr_texts))
             has_embed_text = bool(_extract_embed_text(message))
-            if not has_text and not has_ocr_text and not has_embed_text:
+            has_sticker_or_video = bool(sticker_names) or bool(video_ocr_results and any(t.strip() for t, _ in video_ocr_results))
+            if not has_text and not has_ocr_text and not has_embed_text and not has_sticker_or_video:
                 return False
 
             politeness_result = response.questions.get("politeness_classification")

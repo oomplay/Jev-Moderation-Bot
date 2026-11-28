@@ -22,6 +22,8 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | **User Profiling (`/profile`)** | Scores members on scam risk, spamminess, toxicity, helpfulness, and noobness |
 | **Mod Log Actions** | 1-click Pardon/Ban buttons in `#mod-log` with two-step admin confirmation |
 | **Local Anti-Flood & Mention Guard** | Zero-API flood/duplicate/mass-mention detection with burst cooldown (delete-only on repeat spam) |
+| **Video Moderation (Phase 2)** | Disk-streaming video analysis — downloads in 64 KB chunks, sequential single-frame NSFW+OCR with Semaphore(1), zero large-file RAM usage |
+| **Sticker Moderation (Phase 2)** | Sticker image scanning via normal image pipeline, Lottie (.json) stickers safely skipped, sticker names injected into AI context |
 
 ---
 
@@ -288,6 +290,61 @@ FLOOD_MAX_DUPLICATES=4
 MAX_MENTIONS_PER_MESSAGE=6
 FLOOD_BURST_COOLDOWN_SECONDS=10
 ```
+
+### Video Moderation (Phase 2) — Ultra-Low-RAM Disk-Streaming
+
+Video attachments are processed using a **disk-streaming architecture** that never loads the full video bytes into RAM:
+
+```text
+User sends video (.mp4, .webm, .mov)
+    │
+    ▼
+extract_video_from_message() — validates extension + content-type (video/*)
+    │
+    ▼
+download_video_to_disk() — httpx stream, 64 KB chunks, writes to .media_tmp/
+    │         Updates SHA-256 hash chunk-by-chunk
+    │         Aborts + deletes file if size > MAX_VIDEO_SIZE_MB
+    │
+    ▼
+SHA-256 cache lookup → คืนผลจากแคชถ้าวิดีโอซ้ำ (ไม่ต้องแกะเฟรมซ้ำ)
+    │
+    ▼
+asyncio.Semaphore(1) — บังคับแกะวิดีโอทีละ 1 คลิป
+    │
+    ▼
+process_video_on_disk() — cv2.VideoCapture, อ่านเฟรมละ 1 ตำแหน่ง (15%, 50%, 85%)
+    │         ย่อเฟรมให้ด้านยาวสุด ≤ 960px
+    │         ตรวจ NSFW ทันที — short-circuit ถ้า ≥ threshold
+    │         รัน OCR บนเฟรมที่ผ่าน เก็บเฉพาะข้อความ แล้วปล่อยภาพทิ้ง
+    │
+    ▼
+finally: cap.release() + os.unlink(ไฟล์ชั่วคราว) — ลบ 100% ทุกกรณี
+```
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VIDEO_MODERATION_ENABLED` | `true` | เปิด/ปิดการตรวจสอบวิดีโอแนบ |
+| `MAX_VIDEO_SIZE_MB` | `12` | ขนาดไฟล์วิดีโอสูงสุด (MB) — เกินกว่านี้ตัดทิ้งทันที |
+| `VIDEO_SAMPLE_FRAMES` | `3` | จำนวนเฟรมตัวอย่าง (15%, 50%, 85% ของเฟรมทั้งหมด) |
+| `MEDIA_TEMP_DIR` | `.media_tmp` | โฟลเดอร์พักไฟล์สื่อชั่วคราวบน Data Disk (ไม่แตะ /tmp) |
+
+**Security:**
+- Video downloads are restricted to **Discord CDN/Proxy domains only** (Anti-SSRF)
+- Temporary files are stored in `.media_tmp/` within the project directory (not `/tmp`)
+- All temp files are deleted in `finally` blocks — 100% cleanup guarantee even on exceptions
+
+### Sticker Moderation (Phase 2)
+
+Stickers attached to messages are processed as follows:
+
+- **Sticker names** are extracted and included in the AI evaluation context under `[สติกเกอร์ที่แนบ]`
+- **Sticker images** (PNG, APNG, GIF) are scanned through the normal image OCR+NSFW pipeline
+- **Lottie stickers** (`.json` format) are safely skipped — no error is thrown
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `STICKER_MODERATION_ENABLED` | `true` | เปิด/ปิดการตรวจสอบสติกเกอร์ |
 
 ### Auto DB Retention Cleanup
 

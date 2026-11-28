@@ -742,3 +742,288 @@ class TestGIFvsStatic:
         # Check that no log message contains "(GIF)"
         gif_logs = [call for call in log_calls if "(GIF)" in call]
         assert len(gif_logs) == 0, f"Static image should not log '(GIF)', got: {gif_logs}"
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Video Disk-Streaming Tests
+# ---------------------------------------------------------------------------
+
+class TestVideoDiskStreaming:
+    """ทดสอบการดาวน์โหลดวิดีโอลงดิสก์ทีละ chunk (ไม่เก็บใน RAM)."""
+
+    @pytest.mark.asyncio
+    async def test_download_video_to_disk_chunked_sha256(self):
+        """(ก) ดาวน์โหลดวิดีโอทีละ chunk คำนวณ SHA-256 ถูกต้องและคืน path + hash."""
+        import media_utils
+        from media_utils import download_video_to_disk
+        import hashlib
+
+        fake_video_data = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * (100 * 1024)
+        expected_sha256 = hashlib.sha256(fake_video_data).hexdigest()
+
+        class MockResponse:
+            status_code = 200
+
+            async def aiter_bytes(self, chunk_size=65536):
+                for i in range(0, len(fake_video_data), chunk_size):
+                    yield fake_video_data[i:i + chunk_size]
+
+        class MockClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def get(self, url, follow_redirects=True):
+                return MockResponse()
+
+        with patch("media_utils.httpx.AsyncClient", return_value=MockClient()), \
+             patch("media_utils._is_discord_cdn_url", return_value=True):
+            import tempfile, os
+            tmpdir = tempfile.mkdtemp()
+            orig_tmpdir = media_utils.MEDIA_TEMP_DIR_PATH
+            media_utils.MEDIA_TEMP_DIR_PATH = __import__("pathlib").Path(tmpdir)
+            media_utils.MEDIA_TEMP_DIR_PATH.mkdir(parents=True, exist_ok=True)
+
+            try:
+                result = await download_video_to_disk(
+                    "https://cdn.discordapp.com/attachments/123/456/video.mp4",
+                    timeout=5.0,
+                    max_size_mb=12,
+                )
+                assert result is not None, "ควรคืนค่า (path, sha256)"
+                temp_path, file_hash = result
+                assert file_hash == expected_sha256, f"SHA-256 ไม่ตรง"
+                assert os.path.exists(temp_path), "ไฟล์ชั่วคราวควรยังอยู่หลังดาวน์โหลด"
+                os.unlink(temp_path)
+            finally:
+                media_utils.MEDIA_TEMP_DIR_PATH = orig_tmpdir
+                import shutil
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+    @pytest.mark.asyncio
+    async def test_download_video_exceeds_size_limit_deletes_file(self):
+        """(ข) วิดีโอใหญ่เกิน MAX_VIDEO_SIZE_MB → ตัดการเชื่อมต่อและลบไฟล์ทิ้งทันที."""
+        import media_utils
+        from media_utils import download_video_to_disk
+
+        oversized_data = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * (13 * 1024 * 1024)
+
+        class MockResponse:
+            status_code = 200
+
+            async def aiter_bytes(self, chunk_size=65536):
+                for i in range(0, len(oversized_data), chunk_size):
+                    yield oversized_data[i:i + chunk_size]
+
+        class MockClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def get(self, url, follow_redirects=True):
+                return MockResponse()
+
+        with patch("media_utils.httpx.AsyncClient", return_value=MockClient()), \
+             patch("media_utils._is_discord_cdn_url", return_value=True):
+            import tempfile, os
+            tmpdir = tempfile.mkdtemp()
+            orig_tmpdir = media_utils.MEDIA_TEMP_DIR_PATH
+            media_utils.MEDIA_TEMP_DIR_PATH = __import__("pathlib").Path(tmpdir)
+            media_utils.MEDIA_TEMP_DIR_PATH.mkdir(parents=True, exist_ok=True)
+
+            try:
+                result = await download_video_to_disk(
+                    "https://cdn.discordapp.com/attachments/123/456/big_video.mp4",
+                    timeout=5.0,
+                    max_size_mb=12,
+                )
+                assert result is None, "ควรคืน None เมื่อวิดีโอใหญ่เกินกำหนด"
+            finally:
+                media_utils.MEDIA_TEMP_DIR_PATH = orig_tmpdir
+                import shutil
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+    @pytest.mark.asyncio
+    async def test_download_video_blocks_non_discord_cdn(self):
+        """(ค) บล็อก URL ที่ไม่ใช่ Discord CDN (Anti-SSRF)."""
+        from media_utils import download_video_to_disk
+
+        result = await download_video_to_disk(
+            "https://evil.com/video.mp4",
+            timeout=5.0,
+            max_size_mb=12,
+        )
+        assert result is None, "ควรบล็อก URL ที่ไม่ใช่ Discord CDN"
+
+    @pytest.mark.asyncio
+    async def test_video_cache_hit_skips_processing(self):
+        """(ง) วิดีโอที่เคยตรวจแล้ว → คืนผลจากแคช ไม่ต้องแกะเฟรมซ้ำ."""
+        from media_utils import _video_cache_get, _video_cache_put
+
+        await _video_cache_put("test_hash_123", ("ข้อความจากวิดีโอ", 0.80))
+        cached = await _video_cache_get("test_hash_123")
+        assert cached == ("ข้อความจากวิดีโอ", 0.80), "ควรคืนผลจากแคช"
+
+        assert await _video_cache_get("unknown_hash") is None
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Sticker Tests
+# ---------------------------------------------------------------------------
+
+class TestStickerHandling:
+    """ทดสอบการจัดการสติกเกอร์ (ข้าม Lottie, ดึงชื่อสติกเกอร์)."""
+
+    def test_extract_sticker_names_skips_lottie(self):
+        """(ถี) ข้ามสติกเกอร์ Lottie (.json) อย่างปลอดภัย ไม่โยน Error."""
+        from media_utils import extract_sticker_names
+
+        msg = MagicMock()
+
+        # PNG sticker (ควรดึงชื่อ)
+        png_sticker = MagicMock()
+        png_sticker.name = "cool_sticker"
+        png_sticker.format = "png"
+
+        # Lottie sticker (ควรข้าม)
+        lottie_sticker = MagicMock()
+        lottie_sticker.name = "lottie_sticker"
+        lottie_sticker.format = "lottie"
+
+        # GIF sticker (ควรดึงชื่อ)
+        gif_sticker = MagicMock()
+        gif_sticker.name = "animated_gif"
+        gif_sticker.format = "gif"
+
+        msg.stickers = [png_sticker, lottie_sticker, gif_sticker]
+
+        names = extract_sticker_names(msg)
+        assert "cool_sticker" in names, "ควรดึงชื่อสติกเกอร์ PNG"
+        assert "animated_gif" in names, "ควรดึงชื่อสติกเกอร์ GIF"
+        assert "lottie_sticker" not in names, "ไม่ควรดึงชื่อสติกเกอร์ Lottie"
+
+    def test_extract_sticker_names_empty(self):
+        """(ทด) ไม่มีสติกเกอร์ → คืนลิสต์ว่าง."""
+        from media_utils import extract_sticker_names
+        msg = MagicMock()
+        msg.stickers = []
+        names = extract_sticker_names(msg)
+        assert names == []
+
+    def test_extract_sticker_names_no_stickers_attr(self):
+        """(ถึก) message ไม่มี attribute stickers → คืนลิสต์ว่าง ไม่โยน Error."""
+        from media_utils import extract_sticker_names
+        msg = MagicMock(spec=[])
+        names = extract_sticker_names(msg)
+        assert names == []
+
+
+# ---------------------------------------------------------------------------
+# Phase 2: Video Frame Processing Tests (with cv2 mocking)
+# ---------------------------------------------------------------------------
+
+class TestVideoFrameProcessing:
+    """ทดสอบการประมวลผลเฟรมวิดีโอทีละเฟรม (Sequential Single-Frame)."""
+
+    @pytest.mark.asyncio
+    async def test_process_video_nsfw_short_circuit_first_frame(self):
+        """(จ) เจอ NSFW ที่เฟรมแรก → หยุดทันที ไม่อ่านเฟรมที่เหลือ."""
+        import media_utils
+        from media_utils import process_video_on_disk
+
+        import tempfile, os
+
+        tmpdir = tempfile.mkdtemp()
+        temp_path = os.path.join(tmpdir, "test_video.mp4")
+        try:
+            with open(temp_path, "wb") as f:
+                f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1000)
+
+            frame_reads = []
+
+            import cv2
+
+            class MockCap:
+                def isOpened(self):
+                    return True
+
+                def get(self, prop):
+                    if prop == cv2.CAP_PROP_FRAME_COUNT:
+                        return 300
+                    return 0
+
+                def set(self, prop, val):
+                    pass
+
+                def read(self):
+                    frame_reads.append(1)
+                    return True, __import__("numpy").zeros((100, 100, 3), dtype=__import__("numpy").uint8)
+
+                def release(self):
+                    pass
+
+            with patch("cv2.VideoCapture", return_value=MockCap()), \
+                 patch("media_utils.ENABLE_NSFW_DETECTION", True), \
+                 patch("media_utils._nsfw_predict_sync", return_value=0.90), \
+                 patch("media_utils.NSFW_THRESHOLD", 0.60):
+
+                ocr_text, unsafe_score = process_video_on_disk(temp_path)
+
+                assert unsafe_score >= 0.60, f"ควรตรวจพบ NSFW: {unsafe_score}"
+                assert ocr_text == "", "ไม่ควร OCR เมื่อเจอ NSFW แล้วหยุดทันที"
+                # ควรอ่านเฟรมแรกแล้วหยุด (short-circuit) ไม่อ่านเฟรมที่เหลือ
+                assert len(frame_reads) == 1, f"ควรอ่านแค่เฟรมเดียว แต่อ่าน {len(frame_reads)} เฟรม"
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    @pytest.mark.asyncio
+    async def test_process_video_temp_file_always_deleted(self):
+        """(ฉ) ไฟล์พักใน MEDIA_TEMP_DIR ถูกลบเกลี้ยงหลังจบทุกกรณี แม้เกิด Exception."""
+        import media_utils
+        from media_utils import process_video_on_disk
+
+        import tempfile, os
+
+        tmpdir = tempfile.mkdtemp()
+        temp_path = os.path.join(tmpdir, "test_video.mp4")
+        try:
+            with open(temp_path, "wb") as f:
+                f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1000)
+
+            class MockCap:
+                def isOpened(self):
+                    return True
+
+                def get(self, prop):
+                    if prop == cv2.CAP_PROP_FRAME_COUNT:
+                        return 300
+                    return 0
+
+                def set(self, prop, val):
+                    pass
+
+                def read(self):
+                    return True, __import__("numpy").zeros((100, 100, 3), dtype=__import__("numpy").uint8)
+
+                def release(self):
+                    raise RuntimeError("Simulated release error")
+
+            import cv2
+
+            with patch("cv2.VideoCapture", return_value=MockCap()), \
+                 patch("media_utils.ENABLE_NSFW_DETECTION", False):
+
+                try:
+                    process_video_on_disk(temp_path)
+                except RuntimeError:
+                    pass
+
+            assert not os.path.exists(temp_path), "ไฟล์ชั่วคราวควรถูกลบแม้เกิด Exception"
+        finally:
+            import shutil
+            shutil.rmtree(tmpdir, ignore_errors=True)

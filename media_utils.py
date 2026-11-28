@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import io
 import logging
+import os
 import re
 import sys
 import time
@@ -25,8 +26,13 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
+# cv2 is imported lazily inside process_video_on_disk to avoid heavy module load
+
 from config import (
     ENABLE_NSFW_DETECTION,
+    ENABLE_IMAGE_MODERATION,
+    MAX_VIDEO_SIZE_MB,
+    MEDIA_TEMP_DIR,
     NSFW_GRAY_ZONE_LOW,
     NSFW_SEVERE_THRESHOLD,
     NSFW_THRESHOLD,
@@ -36,6 +42,9 @@ from config import (
     OCR_USER_RATE_LIMIT,
     OCR_USER_RATE_WINDOW,
     OCR_WORKERS,
+    STICKER_MODERATION_ENABLED,
+    VIDEO_MODERATION_ENABLED,
+    VIDEO_SAMPLE_FRAMES,
 )
 
 logger = logging.getLogger("media_utils")
@@ -225,6 +234,56 @@ async def _nsfw_cache_put(key: str, value: float) -> None:
         _nsfw_cache[key] = value
         if len(_nsfw_cache) > NSFW_CACHE_MAX_ENTRIES:
             _nsfw_cache.popitem(last=False)  # LRU eviction
+
+
+# ---------------------------------------------------------------------------
+# Video SHA-256 Cache — คืนผลจากแคชเมื่อวิดีโอซ้ำ (ไม่ต้องแกะเฟรมซ้ำ)
+# ---------------------------------------------------------------------------
+_video_cache: "OrderedDict[str, Tuple[str, float]]" = OrderedDict()
+_video_cache_lock = asyncio.Lock()
+VIDEO_CACHE_MAX_ENTRIES = 256
+
+
+async def _video_cache_get(key: str) -> Optional[Tuple[str, float]]:
+    async with _video_cache_lock:
+        if key in _video_cache:
+            _video_cache.move_to_end(key)
+            return _video_cache[key]
+        return None
+
+
+async def _video_cache_put(key: str, value: Tuple[str, float]) -> None:
+    async with _video_cache_lock:
+        if key in _video_cache:
+            _video_cache.move_to_end(key)
+            _video_cache[key] = value
+            return
+        _video_cache[key] = value
+        if len(_video_cache) > VIDEO_CACHE_MAX_ENTRIES:
+            _video_cache.popitem(last=False)  # LRU eviction
+
+
+# ---------------------------------------------------------------------------
+# Media Temp Directory — พักไฟล์สื่อบน Disk (ไม่แตะ /tmp ของ Container)
+# ---------------------------------------------------------------------------
+MEDIA_TEMP_DIR_PATH = Path(__file__).resolve().parent / MEDIA_TEMP_DIR
+
+
+async def _init_media_temp_dir() -> None:
+    """สร้างโฟลเดอร์พักไฟล์สื่อชั่วคราว และล้างไฟล์ค้างเก่าทั้งหมดตอนเปิดบอท."""
+    MEDIA_TEMP_DIR_PATH.mkdir(parents=True, exist_ok=True)
+    for f in MEDIA_TEMP_DIR_PATH.iterdir():
+        if f.is_file():
+            try:
+                f.unlink()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Video Semaphore — บังคับให้แกะวิดีโอทีละ 1 คลิป (ประหยัด RAM สูงสุด)
+# ---------------------------------------------------------------------------
+_video_semaphore = asyncio.Semaphore(1)
 
 
 # ---------------------------------------------------------------------------
@@ -648,6 +707,211 @@ async def download_image_bytes(
         return None
 
 
+# ---------------------------------------------------------------------------
+# Video Disk-Streaming Download — อ่านทีละ 64 KB chunk เขียนลงดิสก์โดยตรง
+# ห้ามเก็บไบต์วิดีโอทั้งก้อนไว้ใน RAM เด็ดขาด
+# ---------------------------------------------------------------------------
+async def download_video_to_disk(
+    url: str,
+    timeout: float = 5.0,
+    max_size_mb: int = 12,
+) -> Optional[Tuple[str, str]]:
+    """ดาวน์โหลดวิดีโอจาก Discord CDN ลงไฟล์ชั่วคราวบนดิสก์ทีละ chunk.
+
+    อ่านข้อมูลทีละ 64 KB ผ่าน httpx stream เขียนลงไฟล์ใน MEDIA_TEMP_DIR
+    โดยตรง พร้อมอัปเดตค่า hashlib.sha256() ทีละ chunk ไปพร้อมกัน.
+    หากยอดรวมไบต์เกิน max_size_mb ให้ตัดการเชื่อมต่อและลบไฟล์ทิ้งทันที.
+
+    คืนค่า (temp_file_path, sha256_hash) หรือ None ถ้าล้มเหลว / เกินขนาด / ไม่ใช่ Discord CDN.
+    """
+    if not _is_discord_cdn_url(url):
+        logger.warning("Blocked non-Discord-CDN video URL (Anti-SSRF): %s", url)
+        return None
+
+    max_size_bytes = max_size_mb * 1024 * 1024
+    chunk_size = 65536  # 64 KB
+
+    temp_filename = f"video_{hashlib.sha256(url.encode()).hexdigest()[:16]}.tmp"
+    temp_path = MEDIA_TEMP_DIR_PATH / temp_filename
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(url, follow_redirects=True)
+            if resp.status_code != 200:
+                logger.warning("Failed to download video %s: HTTP %d", url, resp.status_code)
+                return None
+
+            sha256 = hashlib.sha256()
+            total_bytes = 0
+
+            with open(temp_path, "wb") as f:
+                async for chunk in resp.aiter_bytes(chunk_size):
+                    f.write(chunk)
+                    sha256.update(chunk)
+                    total_bytes += len(chunk)
+                    if total_bytes > max_size_bytes:
+                        logger.warning(
+                            "Video %s exceeds size limit (%d MB) — aborting download and deleting file",
+                            url, max_size_mb,
+                        )
+                        f.close()
+                        temp_path.unlink(missing_ok=True)
+                        return None
+
+            file_hash = sha256.hexdigest()
+            logger.info(
+                "Video downloaded to disk: %s (%.1f MB, sha256=%s)",
+                temp_path, total_bytes / (1024 * 1024), file_hash[:16],
+            )
+            return str(temp_path), file_hash
+    except Exception as exc:
+        logger.warning("Error downloading video %s: %s", url, exc)
+        temp_path.unlink(missing_ok=True)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Synchronous inference helpers — เรียกจากภายใน asyncio.to_thread thread
+# (ไม่สามารถใช้ await ได้ใน thread จึงต้องมีเวอร์ชัน sync แยกต่างหาก)
+# ---------------------------------------------------------------------------
+def _nsfw_predict_sync(png_bytes: bytes) -> float:
+    """Synchronous NSFW prediction — เรียกจากภายใน process_video_on_disk thread."""
+    global _nsfw_session
+    if _nsfw_session is None:
+        logger.warning("NSFW session not initialized before video processing")
+        return 0.0
+
+    try:
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        img = img.resize((224, 224), Image.Resampling.BICUBIC)
+        arr = np.array(img, dtype=np.float32)
+        arr = arr.transpose(2, 0, 1)[None, ...]  # NCHW [1, 3, 224, 224]
+        input_name = _nsfw_session.get_inputs()[0].name
+        outputs = _nsfw_session.run(None, {input_name: arr})
+        probs = outputs[0].flatten()  # shape [3]: [NSFL, NSFW, SFW]
+        unsafe = float(probs[1] + probs[0]) if len(probs) >= 3 else float(probs[1])
+        return max(0.0, min(1.0, unsafe))
+    except Exception as exc:
+        logger.exception("NSFW sync inference failed: %s", exc)
+        return 0.0
+
+
+def _ocr_predict_sync(png_bytes: bytes) -> str:
+    """Synchronous OCR prediction — เรียกจากภายใน process_video_on_disk thread."""
+    global _ocr_engine
+    if _ocr_engine is None:
+        logger.warning("OCR engine not initialized before video processing")
+        return ""
+
+    try:
+        img = _load_image_from_bytes(png_bytes)
+        if img is None:
+            return ""
+        img = _downscale_image_if_needed(img, OCR_MAX_DIMENSION)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        prepared_png = buf.getvalue()
+
+        result = _ocr_engine.transcribe(prepared_png)
+        if isinstance(result, dict):
+            text = result.get("text", "")
+        elif isinstance(result, str):
+            text = result
+        else:
+            text = str(result)
+        return text.strip() if text and text.strip() else ""
+    except Exception as exc:
+        logger.warning("OCR sync inference failed: %s", exc)
+        return ""
+
+
+def process_video_on_disk(temp_path: str) -> Tuple[str, float]:
+    """ประมวลผลวิดีโอจากไฟล์บนดิสก์แบบทีละเฟรม (รันใน asyncio.to_thread).
+
+    เปิดอ่านด้วย cv2.VideoCapture, วนลูปอ่านทีละ 1 ตำแหน่งเฟรม
+    (15%, 50%, 85% ของเฟรมทั้งหมด):
+      • ย่อเฟรมให้ด้านยาวสุดไม่เกิน 960px
+      • ตรวจ NSFW ทันที — ถ้า >= NSFW_THRESHOLD ให้หยุดลูปทันที (short-circuit)
+      • ถ้าผ่าน NSFW ให้รัน OCR บนเฟรมนั้น เก็บเฉพาะข้อความ แล้วปล่อยภาพทิ้ง
+
+    ในบล็อก finally: cap.release() และลบไฟล์ชั่วคราวเสมอ 100%.
+
+    คืนค่า (ocr_text, max_unsafe_score).
+    """
+    import cv2  # lazy import inside thread
+
+    combined_texts: List[str] = []
+    max_unsafe = 0.0
+
+    cap = cv2.VideoCapture(temp_path)
+    if not cap.isOpened():
+        logger.warning("Cannot open video file: %s", temp_path)
+        return "", 0.0
+
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total_frames <= 0:
+            return "", 0.0
+
+        num_frames = min(VIDEO_SAMPLE_FRAMES, total_frames)
+        if num_frames == 1:
+            frame_indices = [0]
+        elif num_frames == 2:
+            frame_indices = [0, total_frames - 1]
+        else:
+            frame_indices = [
+                int(total_frames * 0.15),
+                int(total_frames * 0.50),
+                int(total_frames * 0.85),
+            ]
+
+        for idx in frame_indices:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                continue
+
+            h, w = frame.shape[:2]
+            max_dim = 960
+            if max(h, w) > max_dim:
+                ratio = min(max_dim / w, max_dim / h)
+                frame = cv2.resize(
+                    frame, (int(w * ratio), int(h * ratio)), interpolation=cv2.INTER_AREA
+                )
+
+            _, buf = cv2.imencode(".png", frame)
+            frame_bytes = buf.tobytes()
+
+            if ENABLE_NSFW_DETECTION:
+                unsafe = _nsfw_predict_sync(frame_bytes)
+                if unsafe > max_unsafe:
+                    max_unsafe = unsafe
+                if unsafe >= NSFW_THRESHOLD:
+                    logger.info(
+                        "Video NSFW short-circuit at frame %d (score=%.4f >= %.2f) — stopping frame read",
+                        idx, unsafe, NSFW_THRESHOLD,
+                    )
+                    break
+
+            text = _ocr_predict_sync(frame_bytes)
+            if text:
+                combined_texts.append(text)
+
+            del frame
+            del frame_bytes
+
+        return " ".join(combined_texts), max_unsafe
+    finally:
+        try:
+            cap.release()
+        except Exception:
+            pass
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+
+
 def _load_image_from_bytes(image_bytes: bytes) -> Optional[Image.Image]:
     """Load image bytes into a PIL Image, handling transparency."""
     try:
@@ -782,6 +1046,79 @@ async def ocr_media_bytes(
         return combined, max_unsafe
     finally:
         _ocr_semaphore.release()
+
+
+# ---------------------------------------------------------------------------
+# Extract video from Discord message (disk-streaming architecture)
+# ---------------------------------------------------------------------------
+async def extract_video_from_message(
+    message,
+    timeout: float = 5.0,
+    max_size_mb: int = 12,
+    user_id: Optional[int] = None,
+) -> List[Tuple[str, float]]:
+    """ดึงวิดีโอจาก message.attachments, ดาวน์โหลดลงดิสก์, ประมวลผลเฟรมทีละเฟรม.
+
+    คืนค่า list of (ocr_text, unsafe_score) — หนึ่งรายการต่อวิดีโอ.
+    ใช้ disk-streaming architecture: ไม่เก็บไบต์วิดีโอทั้งก้อนใน RAM.
+    """
+    if not VIDEO_MODERATION_ENABLED:
+        return []
+
+    results: List[Tuple[str, float]] = []
+
+    try:
+        attachments = getattr(message, "attachments", []) or []
+        for attachment in attachments:
+            filename = getattr(attachment, "filename", "") or ""
+            if not _is_video_extension(filename):
+                continue
+
+            content_type = getattr(attachment, "content_type", "") or ""
+            if content_type and not content_type.startswith("video/"):
+                continue
+
+            size = getattr(attachment, "size", 0) or 0
+            max_size_bytes = max_size_mb * 1024 * 1024
+            if size > max_size_bytes:
+                logger.warning(
+                    "Video attachment %s exceeds size limit (%d MB) — skipping",
+                    filename, max_size_mb,
+                )
+                continue
+
+            url = getattr(attachment, "url", None)
+            if not url:
+                continue
+
+            download_result = await download_video_to_disk(
+                url, timeout=timeout, max_size_mb=max_size_mb
+            )
+            if download_result is None:
+                continue
+
+            temp_path, file_hash = download_result
+
+            cached = await _video_cache_get(file_hash)
+            if cached is not None:
+                Path(temp_path).unlink(missing_ok=True)
+                results.append(cached)
+                continue
+
+            async with _video_semaphore:
+                ocr_text, unsafe_score = await asyncio.to_thread(
+                    process_video_on_disk, temp_path
+                )
+
+            await _video_cache_put(file_hash, (ocr_text, unsafe_score))
+            results.append((ocr_text, unsafe_score))
+
+    except Exception as exc:
+        logger.warning("Error processing video attachments: %s", exc)
+
+    return results
+
+
 __all__ = [
     "OCR_MAX_CONCURRENCY",
     "OCR_MAX_DIMENSION",
@@ -821,6 +1158,17 @@ __all__ = [
     "_ensure_nsfw_deps",
     "_get_nsfw_session",
     "_nsfw_predict",
+    # Video (Phase 2)
+    "_init_media_temp_dir",
+    "_video_semaphore",
+    "_video_cache_get",
+    "_video_cache_put",
+    "download_video_to_disk",
+    "_nsfw_predict_sync",
+    "_ocr_predict_sync",
+    "process_video_on_disk",
+    "extract_video_from_message",
+    "extract_sticker_names",
 ]
 async def extract_media_from_message(
     message,
@@ -882,12 +1230,19 @@ async def extract_media_from_message(
     except Exception as exc:
         logger.warning("Error processing attachments: %s", exc)
 
-    # (b) Stickers
+    # (b) Stickers — ข้ามสติกเกอร์ Lottie (.json) อย่างปลอดภัย ไม่โยน Error
     try:
         stickers = getattr(message, "stickers", []) or []
         for sticker in stickers:
             if len(ocr_results) >= max_images:
                 break
+            # ข้ามสติกเกอร์ Lottie (รูปแบบ JSON) — ไม่มีภาพให้สแกน
+            sticker_format = getattr(sticker, "format", None)
+            if sticker_format is not None:
+                format_str = str(sticker.format).lower()
+                if "lottie" in format_str or "json" in format_str:
+                    logger.debug("Skipping Lottie sticker %s (format=%s)", getattr(sticker, "name", "unknown"), format_str)
+                    continue
             sticker_url = getattr(sticker, "url", None) or getattr(sticker, "image_url", None)
             if not sticker_url:
                 continue
@@ -919,3 +1274,27 @@ async def extract_media_from_message(
         logger.warning("Error processing embeds: %s", exc)
 
     return ocr_results
+
+
+def extract_sticker_names(message) -> List[str]:
+    """ดึงชื่อสติกเกอร์จากข้อความสำหรับใส่ในบริบทภายใต้ [สติกเกอร์ที่แนบ].
+
+    ข้ามสติกเกอร์ Lottie (.json) อย่างปลอดภัย.
+    คืนค่ารายชื่อชื่อสติกเกอร์ (strings).
+    """
+    names: List[str] = []
+    try:
+        stickers = getattr(message, "stickers", []) or []
+        for sticker in stickers:
+            # ข้ามสติกเกอร์ Lottie (รูปแบบ JSON)
+            sticker_format = getattr(sticker, "format", None)
+            if sticker_format is not None:
+                format_str = str(sticker.format).lower()
+                if "lottie" in format_str or "json" in format_str:
+                    continue
+            name = getattr(sticker, "name", None)
+            if name:
+                names.append(name)
+    except Exception as exc:
+        logger.warning("Error extracting sticker names: %s", exc)
+    return names

@@ -61,6 +61,11 @@ class JevModerationBot(commands.Bot):
         # Refresh channel ignore / invite-allowed config from .env
         from moderator import _load_channel_config, _IGNORED_CHANNEL_SET, _INVITE_ALLOWED_CHANNEL_SET
         _load_channel_config()
+
+        # Initialize media temp directory (Phase 2 — disk-streaming video/sticker)
+        from media_utils import _init_media_temp_dir
+        await _init_media_temp_dir()
+        logger.info("Media temp directory initialized: .media_tmp/")
         logger.info(
             "Channel config loaded: %d ignored channels, %d invite-allowed channels",
             len(_IGNORED_CHANNEL_SET),
