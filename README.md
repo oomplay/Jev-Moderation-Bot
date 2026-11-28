@@ -43,6 +43,7 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | `/pardon` | `user` | Administrator | Lifts timeout, pardons offense, saves as safe memory |
 | `/export-feedback` | `file_format` (json/csv) | Administrator | Exports flagged messages and pardon history |
 | `/mod-config` | None | Administrator | Shows current server settings and false-flag precedent count |
+| `/htop` | None | Administrator | Shows bot resource usage (RAM, Disk, DB, Temp, Uptime, Ping). |
 | `/help` | None | Moderate Members | Displays ephemeral reference guide of all commands |
 
 Right-click any user in Discord → **Apps** → **Generate AI Profile** to profile them directly.

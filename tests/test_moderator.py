@@ -2431,3 +2431,151 @@ async def test_nickname_just_changed_prevention():
 
     _NICKNAME_JUST_CHANGED[user_id] = time.monotonic() - 15
     assert _is_nickname_just_changed(user_id) is False
+
+
+
+# ---------------------------------------------------------------------------
+# Phase 5: /htop System Resource Command Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_get_ram_usage_mb_returns_non_negative():
+    """ทดสอบ get_ram_usage_mb() คืนค่าเป็นตัวเลขไม่ติดลบ (อ่านจาก /proc/self/status)."""
+    from main import get_ram_usage_mb
+
+    ram_mb = get_ram_usage_mb()
+    assert isinstance(ram_mb, float)
+    assert ram_mb >= 0.0
+
+
+@pytest.mark.asyncio
+async def test_get_ram_usage_mb_fallback_when_proc_missing():
+    """ทดสอบ get_ram_usage_mb() ใช้ resource.getrusage เป็น fallback เมื่อไม่มี /proc/self/status."""
+    from main import get_ram_usage_mb
+    import builtins
+
+    original_open = builtins.open
+
+    def mock_open(*args, **kwargs):
+        if args[0] == "/proc/self/status":
+            raise FileNotFoundError("No /proc/self/status")
+        return original_open(*args, **kwargs)
+
+    builtins.open = mock_open
+    try:
+        ram_mb = get_ram_usage_mb()
+        assert isinstance(ram_mb, float)
+        assert ram_mb >= 0.0
+    finally:
+        builtins.open = original_open
+
+
+@pytest.mark.asyncio
+async def test_get_disk_usage_gb_returns_non_negative():
+    """ทดสอบ get_disk_usage_gb() คืนค่าเป็นตัวเลข GB ไม่ติดลบ และไม่แสดงเพดานรวม."""
+    from main import get_disk_usage_gb
+
+    disk_gb = await get_disk_usage_gb()
+    assert isinstance(disk_gb, float)
+    assert disk_gb >= 0.0
+
+    # ยืนยันว่าข้อความผลลัพธ์ไม่มีคำว่า "total" หรือ "/" (ไม่แสดงเพดานรวม)
+    result_text = f"{disk_gb:.2f} GB"
+    assert "total" not in result_text.lower()
+    assert "/" not in result_text
+
+
+@pytest.mark.asyncio
+async def test_get_db_size_mb_returns_non_negative():
+    """ทดสอบ get_db_size_mb() คืนค่าขนาดฐานข้อมูลเป็นหน่วย MB ไม่ติดลบ."""
+    from main import get_db_size_mb
+
+    db_size_mb = get_db_size_mb()
+    assert isinstance(db_size_mb, float)
+    assert db_size_mb >= 0.0
+
+
+@pytest.mark.asyncio
+async def test_count_temp_files_returns_non_negative_int():
+    """ทดสอบ count_temp_files() คืนค่าจำนวนไฟล์ชั่วคราวเป็น int ไม่ติดลบ."""
+    from main import count_temp_files
+
+    temp_count = count_temp_files()
+    assert isinstance(temp_count, int)
+    assert temp_count >= 0
+
+
+@pytest.mark.asyncio
+async def test_get_uptime_str_returns_formatted_time():
+    """ทดสอบ get_uptime_str() คืนค่าเป็นสตริงที่มีหน่วยเวลา (วัน/ชม./นาที/วินาที)."""
+    from main import get_uptime_str
+
+    uptime_str = get_uptime_str()
+    assert isinstance(uptime_str, str)
+    assert len(uptime_str) > 0
+    # ต้องมีหน่วยเวลาอย่างน้อยหนึ่งอย่าง
+    has_unit = any(u in uptime_str for u in ["วัน", "ชม.", "นาที", "วินาที"])
+    assert has_unit, f"Uptime string missing time unit: {uptime_str}"
+
+
+@pytest.mark.asyncio
+async def test_htop_command_sends_embed_ephemeral(db: Database):
+    """ทดสอบคำสั่ง /htop ส่ง Embed แบบ ephemeral สำเร็จ."""
+    import config
+    import moderator
+    import main
+
+    orig_appeal = config.APPEAL_ENABLED
+    config.APPEAL_ENABLED = False
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        moderator = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="/htop")
+        msg.channel.id = 300
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        # Mock extract_media_from_message to return empty
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            # Directly test the htop command callback logic
+            from main import htop_cmd
+
+            # Create a mock interaction
+            interaction = AsyncMock(spec=discord.Interaction)
+            interaction.guild = AsyncMock(spec=discord.Guild)
+            interaction.guild.id = guild_id
+            interaction.guild.name = "Test Guild"
+            interaction.response.send_message = AsyncMock()
+
+            # Mock bot latency before calling
+            from unittest.mock import PropertyMock
+
+            with patch.object(type(main.bot), "latency", new_callable=PropertyMock, return_value=0.042):
+                # Call the command callback
+                await htop_cmd.callback(interaction)
+
+            # Verify send_message was called with embed and ephemeral=True
+            interaction.response.send_message.assert_called_once()
+            call_kwargs = interaction.response.send_message.call_args[1]
+            assert call_kwargs.get("ephemeral") is True
+            assert "embed" in call_kwargs
+            embed = call_kwargs["embed"]
+            assert embed.title == "🖥️ Bot Resource Status (htop)"
+    finally:
+        config.APPEAL_ENABLED = orig_appeal

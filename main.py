@@ -13,6 +13,8 @@ import datetime
 import io
 import json
 import logging
+import os
+import resource
 import sys
 import time
 import typing
@@ -152,6 +154,7 @@ class JevModerationBot(commands.Bot):
 
 
 bot = JevModerationBot()
+BOT_START_TIME = datetime.datetime.now(datetime.timezone.utc)
 
 # ---------------------------------------------------------------------------
 # Background DB retention cleanup task (runs every 24 hours)
@@ -722,6 +725,98 @@ async def sync(
             ret += 1
 
     await ctx.send(f"Synced the tree to {ret}/{len(guilds)}.")
+
+
+# ---------------------------------------------------------------------------
+# System Resource Helpers (Phase 5 — /htop command)
+# ---------------------------------------------------------------------------
+
+
+def get_ram_usage_mb() -> float:
+    """อ่านค่าหน่วยความจำที่โปรเซสบอทใช้งานจริงเป็นหน่วย MB (จาก /proc/self/status VmRSS,
+    fallback เป็น resource.getrusage สำหรับ OS อื่น). แสดงเฉพาะตัวเลขที่ใช้จริงเท่านั้น."""
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kb = int(parts[1])
+                        return kb / 1024.0  # KB → MB
+    except Exception:
+        pass
+    try:
+        rusage = resource.getrusage(resource.RUSAGE_SELF)
+        if sys.platform == "darwin":
+            return rusage.ru_maxrss / (1024 * 1024)  # bytes → MB on macOS
+        return rusage.ru_maxrss / 1024.0  # KB → MB on Linux
+    except Exception:
+        return 0.0
+
+
+async def get_disk_usage_gb() -> float:
+    """คำนวณพื้นที่ดิสก์ที่โฟลเดอร์บอทใช้จริงเป็นหน่วย GB (os.scandir แบบไม่ตาม symlink,
+    รันผ่าน asyncio.to_thread เพื่อไม่บล็อก event loop). จาก /home/container ถ้ามีจริงและอ่านได้
+    มิฉะนั้นจากโฟลเดอร์โปรเจกต์ปัจจุบัน."""
+
+    def _calc() -> float:
+        target = "/home/container"
+        if not (os.path.exists(target) and os.access(target, os.R_OK)):
+            target = os.path.abspath(".")
+        total_bytes = 0
+        try:
+            for root, _dirs, files in os.walk(target, followlinks=False):
+                for fname in files:
+                    fpath = os.path.join(root, fname)
+                    try:
+                        total_bytes += os.stat(fpath, follow_symlinks=False).st_size
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        return total_bytes / (1024 ** 3)  # bytes → GB
+
+    try:
+        return await asyncio.to_thread(_calc)
+    except Exception:
+        return 0.0
+
+
+def get_db_size_mb() -> float:
+    """ขนาดไฟล์ฐานข้อมูล SQLite (bot_data.db) เป็นหน่วย MB."""
+    try:
+        return os.path.getsize(config.DATABASE_PATH) / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+
+def count_temp_files() -> int:
+    """จำนวนไฟล์ชั่วคราวที่ค้างอยู่ใน MEDIA_TEMP_DIR (.media_tmp)."""
+    try:
+        return sum(
+            1
+            for entry in os.scandir(config.MEDIA_TEMP_DIR)
+            if entry.is_file(follow_symlinks=False)
+        )
+    except Exception:
+        return 0
+
+
+def get_uptime_str() -> str:
+    """ระยะเวลาที่บอทออนไลน์ต่อเนื่อง (วัน ชม. นาที วินาที)."""
+    delta = datetime.datetime.now(datetime.timezone.utc) - BOT_START_TIME
+    days = delta.days
+    hours, remainder = divmod(delta.seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    parts = []
+    if days:
+        parts.append(f"{days} วัน")
+    if hours:
+        parts.append(f"{hours} ชม.")
+    if minutes:
+        parts.append(f"{minutes} นาที")
+    parts.append(f"{seconds} วินาที")
+    return " ".join(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -1446,6 +1541,42 @@ async def help_command(interaction: discord.Interaction) -> None:
     )
 
     await interaction.response.send_message(view=create_container_view(container), ephemeral=True)
+
+
+@bot.tree.command(name="htop", description="ดูสถานะการใช้ทรัพยากรของบอท (RAM, Disk, Uptime, Ping)")
+@app_commands.checks.has_permissions(administrator=True)
+async def htop_cmd(interaction: discord.Interaction) -> None:
+    """แสดงสถานะการใช้ทรัพยากรของบอท (RAM, Disk, Uptime, Ping) — เฉพาะแอดมิน."""
+    if not interaction.guild:
+        return
+
+    ram_mb = get_ram_usage_mb()
+    disk_gb = await get_disk_usage_gb()
+    db_size_mb = get_db_size_mb()
+    temp_count = count_temp_files()
+    uptime_str = get_uptime_str()
+    ping_ms = round(bot.latency * 1000)
+
+    embed = discord.Embed(
+        title="🖥️ Bot Resource Status (htop)",
+        color=0x5865F2,
+        timestamp=datetime.datetime.now(datetime.timezone.utc),
+    )
+    embed.add_field(name="🧠 RAM Usage", value=f"`{ram_mb:.1f} MB`", inline=True)
+    embed.add_field(name="💾 Disk Usage", value=f"`{disk_gb:.2f} GB`", inline=True)
+    embed.add_field(
+        name="🗄️ Database",
+        value=f"`{db_size_mb:.2f} MB` (`{config.DATABASE_PATH}`)",
+        inline=True,
+    )
+    embed.add_field(
+        name="📁 Temp Files", value=f"`{temp_count}` ไฟล์ใน `.media_tmp/`", inline=True
+    )
+    embed.add_field(name="⏱️ Uptime", value=f"`{uptime_str}`", inline=True)
+    embed.add_field(name="🏓 WebSocket Ping", value=f"`{ping_ms} ms`", inline=True)
+    embed.set_footer(text=f"Jev Moderation Bot • {interaction.guild.name}")
+
+    await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 @bot.tree.error
