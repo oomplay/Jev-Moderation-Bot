@@ -839,7 +839,9 @@ class MessageModerator:
             )
 
         tier_label_thai = "ระดับสูง (ภัยคุกคามมาก)" if is_tier1 else "ระดับกลาง (ภัยคุกคามปานกลาง)"
-        if has_text:
+        if _nsfw_auto_action and not has_text and not has_ocr_text:
+            content_preview = f"รูปภาพไม่เหมาะสม/ล่อแหลม NSFW score: {max_unsafe_score:.2f}"
+        elif has_text:
             content_preview = message.content[:200]
         elif has_ocr_text and ocr_texts:
             combined_ocr = " ".join(t for t in ocr_texts if t.strip())
@@ -896,7 +898,9 @@ class MessageModerator:
                 perms = mod_channel.permissions_for(bot_member)
                 if perms.view_channel and perms.send_messages:
                     dm_status_str = "Delivered ✅" if dm_delivered else "Undelivered (DMs Closed) ❌"
-                    if has_text:
+                    if _nsfw_auto_action and not has_text and not has_ocr_text:
+                        clean_content = f"รูปภาพไม่เหมาะสม/ล่อแหลม NSFW score: {max_unsafe_score:.2f}"
+                    elif has_text:
                         clean_content = message.content.replace("```", "")[:500]
                     elif has_ocr_text and ocr_texts:
                         combined_ocr = " ".join(t for t in ocr_texts if t.strip())
