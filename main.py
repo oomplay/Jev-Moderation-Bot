@@ -1507,6 +1507,71 @@ async def profile_user_context(interaction: discord.Interaction, user: discord.M
     await interaction.followup.send(view=report_view, ephemeral=True)
 
 
+@bot.tree.command(name="update", description="ตรวจสอบอัปเดตและรีสตาร์ทบอทจาก GitHub (แอดมินเท่านั้น)")
+@app_commands.checks.has_permissions(administrator=True)
+async def update_command(interaction: discord.Interaction) -> None:
+    """ตรวจสอบอัปเดตจาก GitHub และรีสตาร์ทบอทหากมีเวอร์ชันใหม่"""
+    if not interaction.guild:
+        await interaction.response.send_message("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    import hashlib
+    import os
+    from urllib.request import Request, urlopen
+    from urllib.error import URLError, HTTPError
+
+    repo = os.environ.get("AUTO_UPDATE_REPO", "oomplay/Jev-Moderation-Bot")
+    branch = os.environ.get("AUTO_UPDATE_BRANCH", "main")
+    version_sha_file = ".version_sha"
+
+    # อ่าน SHA ปัจจุบันจากไฟล์ .version_sha
+    local_sha = None
+    try:
+        with open(version_sha_file, "r", encoding="utf-8") as f:
+            local_sha = f.read().strip()
+    except (OSError, IOError):
+        pass
+
+    # เช็ก SHA ล่าสุดจาก GitHub
+    url = f"https://api.github.com/repos/{repo}/commits/{branch}"
+    req = Request(url, headers={"User-Agent": "jev-moderation-bot-updater"})
+    try:
+        with urlopen(req, timeout=5) as resp:
+            import json
+
+            data = json.loads(resp.read().decode("utf-8"))
+            remote_sha = data.get("sha")
+    except (URLError, HTTPError, OSError, ImportError, ValueError, KeyError) as exc:
+        await interaction.followup.send(
+            f"⚠️ ไม่สามารถเช็กอัปเดตจาก GitHub ได้: {exc}\\n"
+            f"SHA ปัจจุบัน: `{local_sha[:7] if local_sha else 'ไม่มี'}`",
+            ephemeral=True,
+        )
+        return
+
+    if remote_sha == local_sha:
+        await interaction.followup.send(
+            f"✅ บอทใช้อัปเดตล่าสุดอยู่แล้ว ({remote_sha[:7]})",
+            ephemeral=True,
+        )
+        return
+
+    # มีเวอร์ชันใหม่ → รีสตาร์ทด้วย main-rolling_update.py
+    await interaction.followup.send(
+        f"🔄 พบอัปเดตใหม่ ({remote_sha[:7]}) กำลังรีสตาร์ทบอทเพื่อดึงอัปเดต...",
+        ephemeral=True,
+    )
+
+    try:
+        await bot.close()
+    except Exception as exc:
+        logger.warning(f"Error closing bot during update: {exc}")
+
+    os.execv(sys.executable, [sys.executable, "main-rolling_update.py"])
+
+
 @bot.tree.command(name="help", description="List all available moderation and administration commands.")
 @app_commands.checks.has_permissions(moderate_members=True)
 async def help_command(interaction: discord.Interaction) -> None:

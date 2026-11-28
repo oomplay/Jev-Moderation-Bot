@@ -44,6 +44,7 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | `/export-feedback` | `file_format` (json/csv) | Administrator | Exports flagged messages and pardon history |
 | `/mod-config` | None | Administrator | Shows current server settings and false-flag precedent count |
 | `/htop` | None | Administrator | Shows bot resource usage (RAM, Disk, DB, Temp, Uptime, Ping). |
+| `/update` | None | Administrator | ตรวจสอบอัปเดตจาก GitHub และรีสตาร์ทบอทผ่าน main-rolling_update.py |
 | `/help` | None | Moderate Members | Displays ephemeral reference guide of all commands |
 
 Right-click any user in Discord → **Apps** → **Generate AI Profile** to profile them directly.
@@ -459,6 +460,49 @@ Press `Ctrl+C` to initiate a clean shutdown:
 - `httpx.AsyncClient` connection pool is closed
 - OCR engine reference is released
 - `bot.close()` is called via `super().close()`
+
+---
+
+## 🔄 Rolling Update (Phase 5) — สำหรับ Pterodactyl
+
+ไฟล์ `main-rolling_update.py` คือตัวเริ่มต้นสำหรับเซิร์ฟเวอร์ Pterodactyl ที่จะดึงอัปเดตล่าสุดจาก GitHub อัตโนมัติก่อนส่งไม้ต่อไปรัน `main.py` โดยใช้เฉพาะ Python Standard Library (100%) ไม่ต้องอิมพอร์ต `config.py` หรือไลบรารีภายนอก
+
+### การตั้งค่าบน Pterodactyl
+
+ในไฟล์ `start.sh` หรือการตั้งค่า startup ของ Pterodactyl ให้ชี้ไปที่ `main-rolling_update.py` แทน `main.py`:
+
+```bash
+# .env ต้องมีอยู่ในโฟลเดอร์เดียวกันกับ main-rolling_update.py
+AUTO_UPDATE_REPO=oomplay/Jev-Moderation-Bot
+AUTO_UPDATE_BRANCH=main
+python3 main-rolling_update.py
+```
+
+หรือตั้งค่าผ่าน Environment Variables ของ Pterodactyl:
+
+| ตัวแปร | ค่าเริ่มต้น | คำอธิบาย |
+|--------|-----------|----------|
+| `AUTO_UPDATE_REPO` | `oomplay/Jev-Moderation-Bot` | GitHub repository ในรูปแบบ `owner/repo` |
+| `AUTO_UPDATE_BRANCH` | `main` | Branch ที่ต้องการดึงอัปเดต |
+| `MEDIA_TMP_DIR` | `.media_tmp` | โฟลเดอร์พักไฟล์ tarball ชั่วคราว |
+
+### วิธีการทำงาน
+
+1. **เช็ก SHA ด่วน** (timeout 5 วินาที): ดึง commit SHA ล่าสุดจาก GitHub API เทียบกับ `.version_sha`
+2. **ถ้าเวอร์ชันตรงกัน** และมี `main.py` อยู่แล้ว → ข้ามการดาวน์โหลด ส่งไม้ต่อรัน `main.py` ทันที
+3. **ถ้า GitHub ล่ม / ติด Rate Limit** แต่มี `main.py` เดิม → แสดง warning แล้วรัน `main.py` รุ่นเดิม (Fail-Safe ไม่ทำบอทดับ)
+4. **ถ้ามีเวอร์ชันใหม่** → สตรีม tarball ทีละ 64 KB ลงไฟล์ใน `.media_tmp/` (ไม่โหลดทั้งก้อนใน RAM)
+5. **ตรวจสอบ Path Traversal (Zip Slip)** ทุกไฟล์ก่อนแตก ข้ามไฟล์ที่ได้รับการคุ้มครอง: `.env`, `*.db`, `*.db-journal`, `*.db-wal`, `.models/`, `.media_tmp/`, `.pip-tmp/`, `.venv/`, `.git/`
+6. **ตรวจสอบ `requirements.txt`**: หากเปลี่ยนแปลง หรือเป็นการติดตั้งครั้งแรก → รัน `pip install` โดยใช้ `.pip-tmp/` เป็นโฟลเดอร์ temp
+7. **บันทึก SHA** ลง `.version_sha` แล้วทำความสะอาดไฟล์ชั่วคราว
+8. **ส่งไม้ต่อ** ด้วย `os.execv(sys.executable, [sys.executable, "main.py"])` เพื่อแทนที่โปรเซสด้วย `main.py` เวอร์ชันใหม่
+
+### คำสั่ง `/update` สำหรับแอดมิน
+
+แอดมินสามารถใช้คำสั่ง `/update` ใน Discord เพื่อตรวจสอบอัปเดตและรีสตาร์ทบอทได้ทันที:
+- ล็อกสิทธิ์ `administrator=True` ตอบแบบ `ephemeral=True`
+- หากเป็นเวอร์ชันล่าสุดอยู่แล้ว → แจ้ง SHA ปัจจุบัน (7 ตัวแรก)
+- หากมีอัปเดตใหม่ → เรียก `await bot.close()` อย่างสะอาดแล้วส่งไม้ต่อไปรัน `main-rolling_update.py`
 
 ### DM & Mod-Log When Profanity Detected in Image
 
