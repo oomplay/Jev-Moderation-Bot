@@ -682,3 +682,135 @@ async def test_nsfw_gray_zone_calls_llm(db: Database):
     # LLM should be called (gray zone → LLM decides)
     client.evaluate.assert_called_once()
     assert was_moderated is False  # POLITE → allowed
+
+
+# ---------------------------------------------------------------------------
+# on_message_edit — Delayed Link Preview / post-edit moderation tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_on_message_edit_delayed_embeds_triggers_nsfw(db: Database):
+    from main import _recently_moderated
+    _recently_moderated.clear()
+
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    moderator = MessageModerator(client=client, db=db)
+
+    guild_id = 100
+    author_id = 200
+
+    mod_channel = AsyncMock(spec=discord.TextChannel)
+    mod_channel.id = 999
+    mod_channel.send = AsyncMock()
+    perms = MagicMock(spec=discord.Permissions)
+    perms.view_channel = True
+    perms.send_messages = True
+    perms.embed_links = True
+    mod_channel.permissions_for = MagicMock(return_value=perms)
+    await db.set_mod_log_channel(guild_id, 999)
+
+    after = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
+    after.embeds = [MagicMock()]
+    after.guild.get_channel = MagicMock(return_value=mod_channel)
+
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80)]):
+        await moderator.handle_message(after)
+
+    after.delete.assert_called_once()
+    client.evaluate.assert_not_called()
+    assert await db.get_active_offense_count(guild_id, author_id) == 1
+
+    _recently_moderated.clear()
+
+
+@pytest.mark.asyncio
+async def test_handle_message_blocks_url_locally_blocked_domain(db: Database):
+    import config
+    import moderator
+    orig_blocked = config.BLOCKED_DOMAINS
+    config.BLOCKED_DOMAINS = "banned-18plus.com"
+    moderator._BLOCKED_DOMAIN_SET = {"banned-18plus.com"}
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        moderator = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                content="ดูเว็บนี้ http://banned-18plus.com/video")
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        was_moderated = await moderator.handle_message(msg)
+
+        assert was_moderated is True
+        msg.delete.assert_called_once()
+        client.evaluate.assert_not_called()
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+    finally:
+        config.BLOCKED_DOMAINS = orig_blocked
+        moderator._BLOCKED_DOMAIN_SET = {
+            d.strip().lower() for d in config.BLOCKED_DOMAINS.split(",") if d.strip()
+        }
+
+
+@pytest.mark.asyncio
+async def test_handle_message_blocks_url_locally_discord_invite(db: Database):
+    import config
+    orig_invites = config.BLOCK_DISCORD_INVITES
+    config.BLOCK_DISCORD_INVITES = True
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        moderator = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                content="เข้าร่วม https://discord.gg/abc123def")
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        was_moderated = await moderator.handle_message(msg)
+
+        assert was_moderated is True
+        msg.delete.assert_called_once()
+        client.evaluate.assert_not_called()
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+    finally:
+        config.BLOCK_DISCORD_INVITES = orig_invites
+
+
+def test_build_state_summary_with_embed_text():
+    msg = make_mock_message(content="ดูคลิปนี้สิ", account_days=20)
+    summary = build_state_summary(
+        msg,
+        recent_false_flags=[],
+        embed_text="คลิปตลกแมว | นี่คือคำอธิบายจาก Reddit",
+    )
+    assert "[ข้อความตัวอย่างจากลิงก์ที่แนบ]" in summary
+    assert "คลิปตลกแมว" in summary
+    assert "นี่คือคำอธิบายจาก Reddit" in summary
+    assert "ดูคลิปนี้สิ" in summary

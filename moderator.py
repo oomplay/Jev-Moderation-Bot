@@ -13,12 +13,20 @@ import datetime
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 from media_utils import extract_media_from_message
 
 import discord
 from discord import ui
 
-from config import ENABLE_PROFILER, ENABLE_NSFW_DETECTION, NSFW_THRESHOLD, NSFW_SEVERE_THRESHOLD, NSFW_GRAY_ZONE_LOW
+from config import (
+    ENABLE_PROFILER,
+    ENABLE_NSFW_DETECTION,
+    NSFW_THRESHOLD,
+    NSFW_SEVERE_THRESHOLD,
+    NSFW_GRAY_ZONE_LOW,
+)
+import config as _config
 from database import Database, GuildSettings, db_instance
 from media_utils import extract_media_from_message
 from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
@@ -41,6 +49,19 @@ _SAFE_SHORT_WORDS = {
 
 # Regex: only digits (with optional +)
 _DIGITS_ONLY_RE = re.compile(r"^[\d\s\+\-,\.]+$")
+
+# Regex: extract URLs from message content (http/https)
+_URL_RE = re.compile(r"https?://[^\s<>\"]+", re.IGNORECASE)
+
+# Discord invite patterns
+_DISCORD_INVITE_RE = re.compile(
+    r"https?://(?:www\.)?(?:discord\.gg|discord\.com/invite|discordapp\.com/invite)/[A-Za-z0-9\-]+",
+    re.IGNORECASE,
+)
+
+# Build blocked domain set from BLOCKED_DOMAINS config (comma-separated)
+# Rebuilt dynamically in _extract_blocked_url to allow runtime config changes
+_BLOCKED_DOMAIN_SET: set[str] = set()
 
 
 def _is_locally_safe_content(content: str) -> bool:
@@ -73,10 +94,70 @@ def _is_locally_safe_content(content: str) -> bool:
     return False
 
 
+def _extract_blocked_url(message: discord.Message) -> Optional[str]:
+    """ตรวจสอบว่าข้อความมีลิงก์ที่ตรงกับกฎบล็อกในเครื่องหรือไม่.
+
+    คืนค่า URL ที่ถูกบล็อกเป็นตัวแรกที่พบ, หรือ None ถ้าไม่มี.
+    ตรวจสอบทั้ง:
+      1. โดเมนใน BLOCKED_DOMAINS (ถ้าตั้งค่าไว้)
+      2. Discord invite links (ถ้า BLOCK_DISCORD_INVITES=true)
+    """
+    content = message.content or ""
+    urls = _URL_RE.findall(content)
+
+    # Build blocked domain set fresh each call (allows runtime config changes in tests)
+    blocked_domains = {
+        d.strip().lower() for d in _config.BLOCKED_DOMAINS.split(",") if d.strip()
+    }
+
+    for url in urls:
+        try:
+            host = urlparse(url).hostname or ""
+            host_lower = host.lower()
+        except Exception:
+            continue
+
+        # Check blocked domains
+        if blocked_domains:
+            for blocked in blocked_domains:
+                if host_lower == blocked or host_lower.endswith("." + blocked):
+                    return url
+
+        # Check Discord invites
+        if _config.BLOCK_DISCORD_INVITES and _DISCORD_INVITE_RE.match(url):
+            return url
+
+    return None
+
+
+def _extract_embed_text(message: discord.Message) -> Optional[str]:
+    """ดึง title/description จาก message.embeds (ลิงก์ตัวอย่าง) จำกัดไม่เกิน 400 ตัวอักษร.
+
+    ใช้สำหรับส่งชื่อคลิปหรือคำอธิบายโพสต์จากลิงก์ที่แปะ (YouTube, Twitter, Reddit, ฯลฯ)
+    ให้ AI ตรวจจับคำหยาบหรือเนื้อหา 18+ จากชื่อลิงก์และคำอธิบายโพสต์
+    """
+    embeds = getattr(message, "embeds", []) or []
+    parts: List[str] = []
+    for embed in embeds:
+        title = getattr(embed, "title", None)
+        desc = getattr(embed, "description", None)
+        if isinstance(title, str) and title.strip():
+            parts.append(title.strip())
+        if isinstance(desc, str) and desc.strip():
+            parts.append(desc.strip())
+    if not parts:
+        return None
+    combined = " | ".join(parts).strip()
+    if len(combined) > 400:
+        combined = combined[:400].rstrip() + "..."
+    return combined or None
+
+
 def build_state_summary(
     message: discord.Message,
     recent_false_flags: Optional[List[str]] = None,
     ocr_text: Optional[str] = None,
+    embed_text: Optional[str] = None,
 ) -> str:
     """Build a structured state string for TypeSafe AI evaluation."""
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -103,11 +184,17 @@ def build_state_summary(
         "\n=== MESSAGE EVALUATION TARGET ===",
     ])
 
+    # embed text from link previews (title/description)
+    if embed_text:
+        state_lines.append(f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {embed_text}")
+    # OCR text from images
     if ocr_text:
         state_lines.append(f"[ข้อความที่ระบบ OCR อ่านได้จากรูปภาพ/GIF ที่ผู้ใช้ส่ง]: {ocr_text}")
-    elif message.content.strip():
+    # message content (typed text)
+    if message.content.strip():
         state_lines.append(message.content)
-    else:
+    # default when nothing at all
+    if not embed_text and not ocr_text and not message.content.strip():
         state_lines.append("[ไม่มีข้อความและไม่มีสื่อภาพประกอบ]")
 
     return "\n".join(state_lines)
@@ -529,7 +616,15 @@ class MessageModerator:
             )
             return None, "", []
 
-        state_summary = build_state_summary(message, recent_false_flags, ocr_text=combined_ocr_text)
+        # Extract embed text (title/description from link previews) for AI evaluation
+        embed_text = _extract_embed_text(message)
+
+        state_summary = build_state_summary(
+            message,
+            recent_false_flags,
+            ocr_text=combined_ocr_text,
+            embed_text=embed_text,
+        )
 
         choice_criteria: Dict[str, Any] = {
             "LEGITIMATE": {
@@ -574,6 +669,84 @@ class MessageModerator:
         # ocr_texts = list of OCR text strings (from tuples)
         ocr_texts = [t for t, _ in ocr_results] if ocr_results else []
         return response, state_summary, ocr_texts, max_unsafe_score
+
+    async def _execute_url_block_action(
+        self,
+        message: discord.Message,
+        guild: discord.Guild,
+        settings: GuildSettings,
+        blocked_url: str,
+    ) -> None:
+        """จัดการเมื่อตรวจพบลิงก์ต้องห้ามในเครื่อง (ไม่ต้องเรียก LLM API).
+
+        ลบข้อความ + ส่งเตือนสุภาพภาษาไทยทาง DM + บันทึก mod-log
+        """
+        try:
+            await message.delete()
+        except (discord.Forbidden, discord.NotFound):
+            logger.warning("Could not delete blocked-URL message %s", message.id)
+
+        # Build DM content
+        dm_body = (
+            f"## 🛡️ ข้อความของคุณถูกลบใน {guild.name}\n\n"
+            f"⚠️ **สาเหตุ**: ส่งลิงก์ที่ไม่ได้รับอนุญาตในเซิร์ฟเวอร์นี้\n"
+            f"• **ลิงก์ที่ถูกบล็อก**: `{blocked_url}`\n"
+            f"• **สาเหตุ**: โดเมนนี้อยู่ในรายชื่อต้องห้ามของเซิร์ฟเวอร์ หรือเป็นลิงก์เชิญ Discord ที่ปิดกั้นไว้\n\n"
+            f"หากคุณคิดว่าเกิดจากความผิดพลาด โปรดติดต่อผู้ดูแลระบบเซิร์ฟเวอร์"
+        )
+        dm_container = create_container(
+            body=dm_body,
+            accent_color=0xED4245,
+            footer_text=f"เซิร์ฟเวอร์: {guild.name} • Local URL Guard",
+        )
+
+        if isinstance(message.author, discord.Member):
+            await send_user_dm(message.author, dm_container)
+
+        # Record offense
+        await self.db.record_offense(
+            guild_id=guild.id,
+            user_id=message.author.id,
+            channel_id=message.channel.id,
+            message_content=message.content,
+            state_summary=f"Local URL Guard: blocked {blocked_url}",
+            classification="SEVERE_TOXIC",
+            confidence=1.0,
+            noul=1.0,
+            action_taken="URL_BLOCK_DELETE",
+        )
+
+        # Mod-log channel
+        if settings.mod_log_channel_id:
+            mod_channel = guild.get_channel(settings.mod_log_channel_id)
+            if mod_channel and isinstance(mod_channel, discord.TextChannel):
+                bot_member = guild.me
+                perms = mod_channel.permissions_for(bot_member)
+                if perms.view_channel and perms.send_messages:
+                    alert_body = (
+                        f"## 🛡️ TypeSafe Moderation Alert — URL Blocked\n"
+                        f"• **User**: {message.author.mention} (`{message.author.id}`)\n"
+                        f"• **Channel**: {message.channel.mention}\n"
+                        f"• **Action**: URL_BLOCK_DELETE (Local URL Guard — no LLM API)\n"
+                        f"• **Blocked URL**: `{blocked_url}`\n\n"
+                        f"**Message Content**:\n```{message.content.replace('```', '')[:500]}```\n"
+                    )
+                    alert_container = create_container(
+                        body=alert_body,
+                        accent_color=0xED4245,
+                        footer_text="TypeSafe Jev System One • Local URL Guard",
+                    )
+                    action_view = ModLogActionView(
+                        offense_id=0,
+                        user_id=message.author.id,
+                        guild_id=guild.id,
+                        container=alert_container,
+                        db=self.db,
+                    )
+                    try:
+                        await mod_channel.send(view=action_view)
+                    except Exception as exc:
+                        logger.warning("Could not send URL block alert to mod-log: %s", exc)
 
     async def handle_message(self, message: discord.Message) -> bool:
         """Process a message through the moderation pipeline.
@@ -633,6 +806,18 @@ class MessageModerator:
         if settings.mod_log_channel_id and message.channel.id == settings.mod_log_channel_id:
             logger.debug("Skip moderation — message is in mod-log channel %s", message.channel.id)
             return False
+
+        # 3b. Local URL Guard — blocked domains / Discord invites (no LLM API cost)
+        blocked_url = _extract_blocked_url(message)
+        if blocked_url:
+            logger.warning(
+                "Local URL Guard blocked message %s in guild %s: %s",
+                message.id,
+                guild.id,
+                blocked_url,
+            )
+            await self._execute_url_block_action(message, guild, settings, blocked_url)
+            return True
 
         # 4. Local pre-filter: safe short content never calls API (saves quota)
         if message.content.strip() and _is_locally_safe_content(message.content):
@@ -725,6 +910,13 @@ class MessageModerator:
             confidence = ns_confidence
             noul = ns_noul
 
+            # Extract embed text for state_summary even in NSFW fast-path
+            embed_text = _extract_embed_text(message)
+            if embed_text:
+                state_summary = f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {embed_text}\n[ไม่มีข้อความพิมพ์ในข้อความ]"
+            else:
+                state_summary = "[ไม่มีข้อความและไม่มีสื่อภาพประกอบ]"
+
             # Skip the LLM response block below by setting response to a marker
             _nsfw_auto_action = True
         else:
@@ -742,10 +934,11 @@ class MessageModerator:
             if not response:
                 return False
 
-            # Allow messages with no text but with OCR text to proceed through moderation
+            # Allow messages with no text but with OCR text or embed text to proceed through moderation
             has_text = bool(message.content and message.content.strip())
             has_ocr_text = bool(ocr_texts and any(t.strip() for t in ocr_texts))
-            if not has_text and not has_ocr_text:
+            has_embed_text = bool(_extract_embed_text(message))
+            if not has_text and not has_ocr_text and not has_embed_text:
                 return False
 
             politeness_result = response.questions.get("politeness_classification")

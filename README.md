@@ -211,6 +211,47 @@ POLITE / IMPOLITE / SEVERE_TOXIC → Tier 決定 → ลบข้อความ
 | `NSFW_SEVERE_THRESHOLD` | `0.85` | Score threshold for Tier 1 SEVERE_TOXIC (skip LLM API) |
 | `NSFW_GRAY_ZONE_LOW` | `0.35` | Below this score + no text → skip API call entirely |
 
+### Local URL Guard — Blocked Domains & Discord Invites (No LLM API Cost)
+
+When enabled, the bot checks every message for blocked URLs **before** calling any AI API. Matching messages are deleted immediately with a polite Thai warning DM and mod-log entry.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `BLOCK_DISCORD_INVITES` | `false` | Block Discord invite links (`discord.gg`, `discord.com/invite`, `discordapp.com/invite`) |
+| `BLOCKED_DOMAINS` | `""` | Comma-separated list of blocked domains (e.g. `banned-18plus.com, scam-site.com`) |
+
+**Example `.env`:**
+```env
+BLOCK_DISCORD_INVITES=true
+BLOCKED_DOMAINS=banned-18plus.com, scam-site.com, phishing-example.net
+```
+
+When a blocked URL is detected:
+- Message is **deleted immediately**
+- User receives a Thai warning DM explaining the block
+- Mod-log channel receives an alert with the blocked URL
+- **Zero LLM API calls** are made
+
+---
+
+### Delayed Link Previews (`on_message_edit`)
+
+Discord often populates `message.embeds` **after** `on_message` fires (0.5–2 seconds later) when users send links from Tenor, X/Twitter, Reddit, YouTube, Imgur, etc. The bot now handles this:
+
+- **`on_message_edit(before, after)`** detects when new embeds appear on a recent message (< 30 seconds old)
+- Re-sends the updated message through `moderator.handle_message()` for NSFW + OCR scanning
+- A dedup set prevents double punishment for the same message
+- Embed `title`/`description` (max 400 chars) are extracted and included in AI evaluation under `[ข้อความตัวอย่างจากลิงก์ที่แนบ]`
+
+### Anti-SSRF Protection
+
+All image downloading (attachments, stickers, embed previews) is restricted to **Discord CDN/Proxy domains only**:
+- `cdn.discordapp.com`
+- `media.discordapp.net`
+- `images-ext-*.discordapp.net`
+
+Any other URL (including user-supplied links, IP grabbers, or external hosts) is **rejected immediately without making an HTTP request**, preventing SSRF and IP-grabber attacks.
+
 ### DM & Mod-Log When Profanity Detected in Image
 
 **DM (Thai):**
@@ -257,6 +298,10 @@ Tests cover:
 - Escalation ladders, admin view permissions, slash commands
 - OpenThai 2.2 LineEngine 4K downscaling, SHA-256 cache hits, per-user rate limit, semaphore queue timeout
 - Multi-provider fallback logic
+- Anti-SSRF: Discord CDN/Proxy URL whitelist, rejection of external URLs
+- Local URL Guard: blocked domains, Discord invites, zero-LLM blocking
+- Delayed Link Previews: `on_message_edit` triggers NSFW re-moderation
+- Embed title/description extraction in `build_state_summary`
 
 ---
 

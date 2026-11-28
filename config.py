@@ -69,6 +69,12 @@ DATABASE_PATH: str = os.environ.get("DATABASE_PATH", "bot_data.db")
 COMMAND_PREFIX: str = os.environ.get("COMMAND_PREFIX", "!")
 CONTAINER_FOOTER: str = os.environ.get("CONTAINER_FOOTER", "Built by [@brainstormity](https://x.com/brainstormity)")
 
+# ---------------------------------------------------------------------------
+# Local URL Guard — ป้องกันลิงก์อันตรายโดยไม่ต้องเสียค่าเรียก LLM API
+# ---------------------------------------------------------------------------
+BLOCK_DISCORD_INVITES: bool = os.environ.get("BLOCK_DISCORD_INVITES", "false").lower() == "true"
+BLOCKED_DOMAINS: str = os.environ.get("BLOCKED_DOMAINS", "")
+
 
 @dataclass
 class ProviderConfig:

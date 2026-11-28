@@ -467,3 +467,182 @@ async def test_nsfw_high_score_not_skipped():
         assert unsafe >= 0.60, f"Expected unsafe >= 0.60, got {unsafe}"
         # Content with no text but high NSFW should NOT be skipped
         assert unsafe > 0.35  # Above gray zone low
+
+
+# ---------------------------------------------------------------------------
+# Anti-SSRF Tests — download_image_bytes must only accept Discord CDN/Proxy URLs
+# ---------------------------------------------------------------------------
+
+class TestAntiSSRF:
+    """ทดสอบการป้องกัน SSRF: อนุญาตเฉพาะโดเมน CDN/Proxy ของ Discord เท่านั้น."""
+
+    @pytest.mark.parametrize(
+        "url,expected",
+        [
+            ("https://cdn.discordapp.com/attachments/123/456/image.png", True),
+            ("https://media.discordapp.net/attachments/123/456/image.png", True),
+            ("https://images-ext-1.discordapp.net/attachments/123/456/image.png", True),
+            ("https://images-ext-2.discordapp.net/attachments/123/456/image.png", True),
+            ("https://evil.com/image.png", False),
+            ("https://i.imgur.com/image.png", False),
+            ("https://example.com/secret", False),
+            ("http://cdn.discordapp.com/attachments/123/image.png", False),
+            ("https://cdn.discordapp.com.evil.com/image.png", False),
+        ],
+    )
+    def test_is_discord_cdn_url(self, url, expected):
+        assert media_utils._is_discord_cdn_url(url) == expected
+
+    @pytest.mark.asyncio
+    async def test_download_image_bytes_blocks_non_discord_url(self):
+        result = await media_utils.download_image_bytes("https://evil.com/ip-grabber.png")
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_download_image_bytes_blocks_http_not_https(self):
+        result = await media_utils.download_image_bytes("http://cdn.discordapp.com/attachments/123/image.png")
+        assert result is None
+
+    @pytest.mark.asyncio
+    async def test_download_image_bytes_accepts_discord_cdn(self):
+        from unittest.mock import patch
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.content = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
+        with patch("media_utils.httpx.AsyncClient") as mock_client:
+            mock_client.return_value.__aenter__.return_value.get = AsyncMock(return_value=mock_response)
+            result = await media_utils.download_image_bytes(
+                "https://cdn.discordapp.com/attachments/123/456/image.png"
+            )
+        assert result is not None
+
+
+# ---------------------------------------------------------------------------
+# embed title/description extraction tests (moderator._extract_embed_text)
+# ---------------------------------------------------------------------------
+
+class TestEmbedTextExtraction:
+    """ทดสอบการดึงข้อความจาก embed title/description."""
+
+    def test_extract_embed_text_title_only(self):
+        from moderator import _extract_embed_text
+        embed = MagicMock()
+        embed.title = "คลิปตลกแมว"
+        embed.description = None
+        msg = MagicMock()
+        msg.embeds = [embed]
+        result = _extract_embed_text(msg)
+        assert result == "คลิปตลกแมว"
+
+    def test_extract_embed_text_description_only(self):
+        from moderator import _extract_embed_text
+        embed = MagicMock()
+        embed.title = None
+        embed.description = "นี่คือคำอธิบายของโพสต์จาก Reddit"
+        msg = MagicMock()
+        msg.embeds = [embed]
+        result = _extract_embed_text(msg)
+        assert "นี่คือคำอธิบายของโพสต์จาก Reddit" in result
+
+    def test_extract_embed_text_both(self):
+        from moderator import _extract_embed_text
+        embed = MagicMock()
+        embed.title = "หัวข้อวิดีโอ"
+        embed.description = "คำอธิบายยาวๆ ของวิดีโอนี้"
+        msg = MagicMock()
+        msg.embeds = [embed]
+        result = _extract_embed_text(msg)
+        assert "หัวข้อวิดีโอ" in result
+        assert "คำอธิบายยาวๆ ของวิดีโอนี้" in result
+
+    def test_extract_embed_text_empty(self):
+        from moderator import _extract_embed_text
+        embed = MagicMock()
+        embed.title = None
+        embed.description = None
+        msg = MagicMock()
+        msg.embeds = [embed]
+        result = _extract_embed_text(msg)
+        assert result is None
+
+    def test_extract_embed_text_no_embeds(self):
+        from moderator import _extract_embed_text
+        msg = MagicMock()
+        msg.embeds = []
+        result = _extract_embed_text(msg)
+        assert result is None
+
+    def test_extract_embed_text_truncation(self):
+        from moderator import _extract_embed_text
+        embed = MagicMock()
+        embed.title = "x" * 500
+        embed.description = None
+        msg = MagicMock()
+        msg.embeds = [embed]
+        result = _extract_embed_text(msg)
+        assert len(result) <= 403
+        assert result.endswith("...")
+
+
+# ---------------------------------------------------------------------------
+# Local URL Guard tests (moderator._extract_blocked_url)
+# ---------------------------------------------------------------------------
+
+class TestLocalURLGuard:
+    """ทดสอบตัวกรองลิงก์ในเครื่อง (ไม่ต้องเรียก LLM API)."""
+
+    def setup_method(self):
+        import config
+        self._orig_blocked = config.BLOCKED_DOMAINS
+        self._orig_invites = config.BLOCK_DISCORD_INVITES
+        config.BLOCKED_DOMAINS = "banned-18plus.com, scam-site.com"
+        config.BLOCK_DISCORD_INVITES = True
+        # Rebuild the module-level set in moderator
+        import moderator
+        moderator._BLOCKED_DOMAIN_SET = {
+            d.strip().lower() for d in config.BLOCKED_DOMAINS.split(",") if d.strip()
+        }
+
+    def teardown_method(self):
+        import config
+        config.BLOCKED_DOMAINS = self._orig_blocked
+        config.BLOCK_DISCORD_INVITES = self._orig_invites
+        import moderator
+        moderator._BLOCKED_DOMAIN_SET = {
+            d.strip().lower() for d in config.BLOCKED_DOMAINS.split(",") if d.strip()
+        }
+
+    def test_extract_blocked_url_blocked_domain(self):
+        from moderator import _extract_blocked_url
+        msg = MagicMock()
+        msg.content = "ดูเว็บนี้สิ http://banned-18plus.com/video"
+        result = _extract_blocked_url(msg)
+        assert result == "http://banned-18plus.com/video"
+
+    def test_extract_blocked_url_subdomain_match(self):
+        from moderator import _extract_blocked_url
+        msg = MagicMock()
+        msg.content = "ดูสิ http://evil.subdomain.scam-site.com/phish"
+        result = _extract_blocked_url(msg)
+        assert result == "http://evil.subdomain.scam-site.com/phish"
+
+    def test_extract_blocked_url_discord_invite(self):
+        from moderator import _extract_blocked_url
+        msg = MagicMock()
+        msg.content = "เข้าร่วมเซิร์ฟ https://discord.gg/abc123def"
+        result = _extract_blocked_url(msg)
+        assert result == "https://discord.gg/abc123def"
+
+    def test_extract_blocked_url_no_match(self):
+        from moderator import _extract_blocked_url
+        msg = MagicMock()
+        msg.content = "ดูวิดีโอ https://youtube.com/watch?v=abc123"
+        result = _extract_blocked_url(msg)
+        assert result is None
+
+    def test_extract_blocked_url_no_urls(self):
+        from moderator import _extract_blocked_url
+        msg = MagicMock()
+        msg.content = "สวัสดีครับทุกคน ไม่มีลิงก์ใดๆ"
+        result = _extract_blocked_url(msg)
+        assert result is None

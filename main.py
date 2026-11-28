@@ -7,6 +7,7 @@ real-time on_message moderation pipeline.
 from __future__ import annotations
 
 import csv
+import datetime
 import io
 import json
 import logging
@@ -76,6 +77,12 @@ class JevModerationBot(commands.Bot):
 
 
 bot = JevModerationBot()
+
+# Dedup set: message IDs already moderated via on_message_edit (prevents double punishment
+# when Delayed Link Previews trigger handle_message twice for the same message)
+_recently_moderated: set[int] = set()
+
+
 _providers = [
     ProviderConfig(
         name=p.name,
@@ -140,6 +147,60 @@ async def on_message(message: discord.Message) -> None:
     # 4. If message was not removed by moderation, allow normal command processing
     if not was_moderated:
         await bot.process_commands(message)
+
+
+@bot.event
+async def on_message_edit(before: discord.Message, after: discord.Message) -> None:
+    """Delayed Link Preview / post-edit moderation.
+
+    Discord มักจะเติม message.embeds ทีหลัง (0.5–2 วินาทีหลัง on_message)
+    เมื่อผู้ใช้ส่งลิงก์เช่น Tenor, X/Twitter, Reddit, YouTube, Imgur.
+    ถ้า embeds เพิ่งโผล่ขึ้นมาใหม่ หรือข้อความถูกแก้ไขเพิ่มเติม
+    และข้อความอายุไม่เกิน 30 วินาที ให้ส่งเข้าประมวลผลซ้ำทันที.
+    """
+    # Ignore bots and non-guild messages
+    if before.author.bot or not after.guild:
+        return
+
+    # Only process messages younger than 30 seconds
+    age = (datetime.datetime.now(datetime.timezone.utc) - after.created_at).total_seconds()
+    if age > 30:
+        return
+
+    # Detect new embeds (Delayed Link Previews) or significant content change
+    before_embeds = bool(getattr(before, "embeds", None))
+    after_embeds = bool(getattr(after, "embeds", None))
+    content_changed = (before.content or "") != (after.content or "")
+
+    if not before_embeds and after_embeds:
+        logger.info(
+            "Delayed embeds detected on message %s (age=%.1fs) — re-moderating",
+            after.id,
+            age,
+        )
+    elif content_changed and after_embeds:
+        logger.info(
+            "Content + embeds changed on message %s (age=%.1fs) — re-moderating",
+            after.id,
+            age,
+        )
+    else:
+        return
+
+    # Dedup: avoid processing the same message twice
+    if after.id in _recently_moderated:
+        return
+    _recently_moderated.add(after.id)
+
+    # Clean up old entries occasionally to prevent unbounded growth
+    if len(_recently_moderated) > 1000:
+        _recently_moderated.clear()
+
+    # Re-run moderation on the updated message
+    try:
+        await moderator.handle_message(after)
+    except Exception as exc:
+        logger.exception("Unexpected error in on_message_edit handler: %s", exc)
 
 
 # ---------------------------------------------------------------------------

@@ -12,11 +12,13 @@ import asyncio
 import hashlib
 import io
 import logging
+import re
 import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import List, Optional, Tuple
+from urllib.parse import urlparse
 
 import httpx
 import numpy as np
@@ -61,6 +63,42 @@ NSFW_REPO_ID = "OwenElliott/image-safety-classifier-s"
 NSFW_MODEL_FILENAME = "image-safety-classifier-s.onnx"
 NSFW_INT8_FILENAME = "image-safety-classifier-s_int8.onnx"
 NSFW_LABELS = ["NSFL", "NSFW", "SFW"]  # order matches config.json label_names (index 0=NSFL, 1=NSFW, 2=SFW)
+
+# ---------------------------------------------------------------------------
+# Anti-SSRF: Allowed Discord CDN / Proxy domains for image downloading
+# Only these hosts may be fetched — blocks IP grabbers and SSRF attacks
+# ---------------------------------------------------------------------------
+DISCORD_CDN_DOMAINS = {
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "images-ext-1.discordapp.net",
+    "images-ext-2.discordapp.net",
+}
+
+
+def _is_discord_cdn_url(url: str) -> bool:
+    """ตรวจสอบว่า URL อยู่ในโดเมน CDN/Proxy ของ Discord เท่านั้น (Anti-SSRF).
+
+    อนุญาตเฉพาะ:
+      • cdn.discordapp.com
+      • media.discordapp.net
+      • images-ext-*.discordapp.net (proxy URLs ของ embed/attachment)
+    ห้ามยิง HTTP ไปยังโดเมนภายนอกโดยเด็ดขาด
+    """
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme != "https":
+            return False
+        host = parsed.hostname or ""
+        if host in DISCORD_CDN_DOMAINS:
+            return True
+        # images-ext-1.discordapp.net, images-ext-2.discordapp.net, etc.
+        if host.endswith(".discordapp.net") and host.startswith("images-ext-"):
+            return True
+        return False
+    except Exception:
+        return False
+
 
 _nsfw_session = None
 _nsfw_session_lock = asyncio.Lock()
@@ -585,7 +623,15 @@ async def download_image_bytes(
     timeout: float = 5.0,
     max_size: int = 8_388_608,
 ) -> Optional[bytes]:
-    """Download image bytes from a URL with size limit."""
+    """Download image bytes from a URL with size limit.
+
+    Anti-SSRF: Only Discord CDN/Proxy domains are allowed. Any other URL
+    (including user-supplied links, IP grabbers, or external hosts) is
+    rejected immediately without making an HTTP request.
+    """
+    if not _is_discord_cdn_url(url):
+        logger.warning("Blocked non-Discord-CDN URL (Anti-SSRF): %s", url)
+        return None
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.get(url, follow_redirects=True)
@@ -758,6 +804,8 @@ __all__ = [
     "ocr_media_bytes",
     "extract_media_from_message",
     "download_image_bytes",
+    "_is_discord_cdn_url",
+    "DISCORD_CDN_DOMAINS",
     # NSFW
     "NSFW_MODEL_DIR",
     "NSFW_REPO_ID",
@@ -839,16 +887,18 @@ async def extract_media_from_message(
     except Exception as exc:
         logger.warning("Error processing stickers: %s", exc)
 
-    # (c) Embeds - image URLs
+    # (c) Embeds - image URLs (prefer Discord proxy_url for Anti-SSRF)
     try:
         embeds = getattr(message, "embeds", []) or []
         for embed in embeds:
             if len(ocr_results) >= max_images:
                 break
             embed_image = getattr(embed, "image", None)
-            if embed_image and getattr(embed_image, "url", None):
-                url = embed_image.url
-            else:
+            url = None
+            if embed_image:
+                # Prefer proxy_url (Discord CDN proxy) over raw url
+                url = getattr(embed_image, "proxy_url", None) or getattr(embed_image, "url", None)
+            if not url:
                 url = getattr(embed, "url", None)
                 if url and not _has_image_extension(url):
                     continue
