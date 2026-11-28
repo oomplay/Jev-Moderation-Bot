@@ -774,10 +774,11 @@ async def ocr_media_bytes(
 
         await _ocr_cache_put(cache_key, combined)
         await _nsfw_cache_put(cache_key, max_unsafe)
+        gif_tag = " (GIF)" if is_gif else ""
         if combined:
-            logger.info("Local OCR result (GIF): %s", combined)
+            logger.info("Local OCR result%s: %s", gif_tag, combined)
         if max_unsafe > 0:
-            logger.info("NSFW unsafe_score (GIF): %.4f", max_unsafe)
+            logger.info("NSFW unsafe_score%s: %.4f", gif_tag, max_unsafe)
         return combined, max_unsafe
     finally:
         _ocr_semaphore.release()
@@ -835,10 +836,30 @@ async def extract_media_from_message(
       (b) message.stickers - sticker images
       (c) message.embeds - image URLs from embeds (Tenor/Giphy thumbnails, etc.)
 
+    URLs are deduplicated within the message so the same attachment/embed URL
+    is never downloaded twice (Anti-redundancy + Anti-SSRF efficiency).
+
     Returns a list of (ocr_text, unsafe_score) tuples — one per image.
     unsafe_score = P(NSFW) + P(NSFL) from ONNX NSFW detector (0.0 = clean).
     """
     ocr_results: List[Tuple[str, float]] = []
+    seen_urls: set[str] = set()
+
+    async def _process_image_bytes(url: str, filename: str) -> bool:
+        """Download + OCR+NSFW a single image URL. Returns True if processed."""
+        if url in seen_urls:
+            logger.debug("Skipping duplicate URL in message: %s", url)
+            return False
+        seen_urls.add(url)
+
+        image_bytes = await download_image_bytes(url, timeout=timeout, max_size=max_size)
+        if not image_bytes:
+            return False
+        text, unsafe = await ocr_media_bytes(
+            image_bytes, filename=filename, user_id=user_id, max_size=max_size
+        )
+        ocr_results.append((text, unsafe))
+        return True
 
     # (a) Attachments
     try:
@@ -857,12 +878,7 @@ async def extract_media_from_message(
             url = getattr(attachment, "url", None)
             if not url:
                 continue
-            image_bytes = await download_image_bytes(url, timeout=timeout, max_size=max_size)
-            if image_bytes:
-                text, unsafe = await ocr_media_bytes(
-                    image_bytes, filename=filename, user_id=user_id, max_size=max_size
-                )
-                ocr_results.append((text, unsafe))
+            await _process_image_bytes(url, filename)
     except Exception as exc:
         logger.warning("Error processing attachments: %s", exc)
 
@@ -875,15 +891,9 @@ async def extract_media_from_message(
             sticker_url = getattr(sticker, "url", None) or getattr(sticker, "image_url", None)
             if not sticker_url:
                 continue
-            image_bytes = await download_image_bytes(sticker_url, timeout=timeout, max_size=max_size)
-            if image_bytes:
-                text, unsafe = await ocr_media_bytes(
-                    image_bytes,
-                    filename=f"sticker_{getattr(sticker, 'id', 'unknown')}",
-                    user_id=user_id,
-                    max_size=max_size,
-                )
-                ocr_results.append((text, unsafe))
+            await _process_image_bytes(
+                sticker_url, f"sticker_{getattr(sticker, 'id', 'unknown')}"
+            )
     except Exception as exc:
         logger.warning("Error processing stickers: %s", exc)
 
@@ -904,12 +914,7 @@ async def extract_media_from_message(
                     continue
             if not url:
                 continue
-            image_bytes = await download_image_bytes(url, timeout=timeout, max_size=max_size)
-            if image_bytes:
-                text, unsafe = await ocr_media_bytes(
-                    image_bytes, filename="embed_image", user_id=user_id, max_size=max_size
-                )
-                ocr_results.append((text, unsafe))
+            await _process_image_bytes(url, "embed_image")
     except Exception as exc:
         logger.warning("Error processing embeds: %s", exc)
 

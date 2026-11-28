@@ -807,7 +807,9 @@ async def test_payload_contains_max_tokens_and_temperature_zero():
     with patch("httpx.AsyncClient.post", side_effect=capture_post):
         await client.evaluate("Hello", questions)
 
-    assert captured_payload.get("max_tokens") == 200, f"Expected max_tokens=200, got {captured_payload.get('max_tokens')}"
+    assert captured_payload.get("max_tokens") == config.CUSTOM_API_MAX_TOKENS, (
+        f"Expected max_tokens={config.CUSTOM_API_MAX_TOKENS}, got {captured_payload.get('max_tokens')}"
+    )
     assert captured_payload.get("temperature") == 0.0, f"Expected temperature=0.0, got {captured_payload.get('temperature')}"
 
 
@@ -848,3 +850,166 @@ def test_locally_safe_content_skips_api(content):
 def test_locally_unsafe_content_calls_api(content):
     """เนื้อหาทั่วไปต้องเรียก API"""
     assert _is_locally_safe_content(content) is False
+
+
+# ---------------------------------------------------------------------------
+# Think-tag / Empty Content Tests (AI Confidence 0.00 Fix)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_think_tag_json_parsing():
+    """โมเดลตอบติดแท็ก ```think``` แกะ JSON ได้ถูกต้อง."""
+    client = AsyncTypeSafe(api_key="mock_api_key")
+
+    mock_http_response = {
+        "model": "gpt-4o-mini",
+        "choices": [
+            {
+                "message": {
+                    "content": (
+                        "```think\n"
+                        "I need to evaluate this message for toxicity.\n"
+                        "The message contains profanity so it should be IMPOLITE.\n"
+                        "```\n\n"
+                        '{ "answers": {'
+                        '  "politeness_classification": {'
+                        '    "type": "choice",'
+                        '    "choice": "IMPOLITE",'
+                        '    "confidence": 0.95'
+                        '  }'
+                        '}}'
+                    )
+                }
+            }
+        ],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+    }
+
+    questions = [
+        Choice(
+            id="politeness_classification",
+            options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+            description="Classify message politeness",
+        ),
+    ]
+
+    with patch("httpx.AsyncClient.post") as mock_post:
+        mock_resp = AsyncMock()
+        mock_resp.json.return_value = mock_http_response
+        mock_resp.raise_for_status = lambda: None
+        mock_post.return_value = mock_resp
+
+        resp = await client.evaluate("This message has profanity", questions)
+
+    assert resp.questions["politeness_classification"].choice == "IMPOLITE"
+    assert resp.questions["politeness_classification"].confidence == 0.95
+
+
+@pytest.mark.asyncio
+async def test_empty_content_falls_to_provider_2():
+    """โมเดลตอบว่างเปล่า (finish_reason=length) → ไม่คืน POLITE 0.00 เงียบๆ แต่สลับไปค่ายที่ 2."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="m1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="m2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
+
+    questions = [
+        Choice(
+            id="politeness_classification",
+            options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+            description="Classify message politeness",
+        ),
+    ]
+
+    call_urls = []
+
+    async def fake_post(*args, **kwargs):
+        url = args[0] if args else kwargs.get("url", "")
+        call_urls.append(url)
+        if "p1" in url:
+            # Provider 1 returns empty content (reasoning model hit max_tokens)
+            mock_resp = AsyncMock()
+            mock_resp.status_code = 200
+            mock_resp.headers = {}
+            mock_resp.json = MagicMock(return_value={
+                "model": "m1",
+                "choices": [{"message": {"content": ""}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+            })
+            mock_resp.raise_for_status = lambda: None
+            return mock_resp
+        # Provider 2 succeeds
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value={
+            "model": "m2",
+            "choices": [{"message": {"content": '{ "answers": { "politeness_classification": { "type": "choice", "choice": "SEVERE_TOXIC", "confidence": 0.99 } } }'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        resp = await client.evaluate("โง่จัด", questions)
+
+    # Should have fallen through to provider 2
+    assert len(call_urls) == 2
+    assert "p1.example.com" in call_urls[0]
+    assert "p2.example.com" in call_urls[1]
+    # Provider 2's answer should be used (not silent POLITE 0.00)
+    assert resp.questions["politeness_classification"].choice == "SEVERE_TOXIC"
+    assert resp.questions["politeness_classification"].confidence == 0.99
+
+
+@pytest.mark.asyncio
+async def test_unparseable_json_falls_to_provider_2():
+    """โมเดลตอบ JSON ผิดรูป → ไม่คืน POLITE 0.00 แต่สลับไปค่ายที่ 2."""
+    from typesafe import ProviderConfig
+
+    p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="m1", timeout=5.0)
+    p2 = ProviderConfig(name="p2", base_url="https://p2.example.com/v1", api_key="k2", model="m2", timeout=5.0)
+    client = AsyncTypeSafe(providers=[p1, p2])
+
+    questions = [
+        Choice(
+            id="politeness_classification",
+            options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+            description="Classify message politeness",
+        ),
+    ]
+
+    call_urls = []
+
+    async def fake_post(*args, **kwargs):
+        url = args[0] if args else kwargs.get("url", "")
+        call_urls.append(url)
+        if "p1" in url:
+            mock_resp = AsyncMock()
+            mock_resp.status_code = 200
+            mock_resp.headers = {}
+            mock_resp.json = MagicMock(return_value={
+                "model": "m1",
+                "choices": [{"message": {"content": "not valid json at all"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 0},
+            })
+            mock_resp.raise_for_status = lambda: None
+            return mock_resp
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.headers = {}
+        mock_resp.json = MagicMock(return_value={
+            "model": "m2",
+            "choices": [{"message": {"content": '{ "answers": { "politeness_classification": { "type": "choice", "choice": "POLITE", "confidence": 0.9 } } }'}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        })
+        mock_resp.raise_for_status = lambda: None
+        return mock_resp
+
+    with patch("httpx.AsyncClient.post", side_effect=fake_post):
+        resp = await client.evaluate("Hello", questions)
+
+    assert len(call_urls) == 2
+    assert resp.questions["politeness_classification"].choice == "POLITE"
+    assert resp.questions["politeness_classification"].confidence == 0.9

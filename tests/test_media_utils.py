@@ -136,6 +136,7 @@ def make_mock_embed(image_url: str = None) -> MagicMock:
     if image_url:
         embed_image = MagicMock()
         embed_image.url = image_url
+        embed_image.proxy_url = None  # Force fallback to .url
         embed.image = embed_image
     else:
         embed.image = None
@@ -646,3 +647,93 @@ class TestLocalURLGuard:
         msg.content = "สวัสดีครับทุกคน ไม่มีลิงก์ใดๆ"
         result = _extract_blocked_url(msg)
         assert result is None
+
+
+# ---------------------------------------------------------------------------
+# URL Deduplication Tests — Same image downloaded only once per message
+# ---------------------------------------------------------------------------
+
+class TestURLDeduplication:
+    """ทดสอบการตัด URL ซ้ำในข้อความเดียว — ดาวน์โหลดแค่ 1 ครั้ง."""
+
+    @pytest.mark.asyncio
+    async def test_same_attachment_and_embed_url_downloaded_once(self):
+        """attachment URL และ embed URL เดียวกัน → download_image_bytes ถูกเรียกครั้งเดียว."""
+        mock_message = MagicMock()
+        same_url = "https://cdn.discordapp.com/attachments/123/456/image.png"
+        mock_message.attachments = [make_mock_attachment("image.png", same_url, size=1000)]
+        mock_message.stickers = []
+        mock_message.embeds = [
+            make_mock_embed(same_url)  # Same URL as attachment
+        ]
+
+        download_count = 0
+
+        async def counting_download(url, timeout=5.0, max_size=8_388_608):
+            nonlocal download_count
+            download_count += 1
+            return make_static_image_bytes()
+
+        with patch("media_utils.download_image_bytes", side_effect=counting_download), \
+             patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="test")):
+            result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+
+        assert download_count == 1, f"Expected 1 download, got {download_count}"
+        assert len(result) == 1
+
+
+# ---------------------------------------------------------------------------
+# GIF vs Static Image Detection Tests
+# ---------------------------------------------------------------------------
+
+class TestGIFvsStatic:
+    """ทดสอบการแยกภาพนิ่งกับภาพเคลื่อนไหว — ไม่รันโหมด GIF ซ้ำกับภาพนิ่ง."""
+
+    def test_static_png_not_treated_as_gif(self):
+        """ไฟล์ .png → is_gif = False → ไม่มี log '(GIF)'."""
+        png_bytes = make_static_image_bytes(fmt="PNG")
+        is_gif = png_bytes[:6] in (b"GIF87a", b"GIF89a")
+        assert is_gif is False
+
+    def test_gif_header_detected(self):
+        """ไฟล์ GIF จริง → is_gif = True."""
+        gif_bytes = make_animated_gif_bytes()
+        is_gif = gif_bytes[:6] in (b"GIF87a", b"GIF89a")
+        assert is_gif is True
+
+    @pytest.mark.asyncio
+    async def test_static_image_logs_without_gif_tag(self):
+        """ภาพนิ่ง → log ไม่มีคำว่า '(GIF)'."""
+        import io as _io
+        image_bytes = make_static_image_bytes()
+
+        log_calls = []
+
+        async def mock_ocr_internal(image_bytes):
+            return "", 0.0
+
+        with patch("media_utils._ocr_image_bytes_internal", side_effect=mock_ocr_internal), \
+             patch("media_utils._ocr_cache_get", return_value=None), \
+             patch("media_utils._ocr_cache_put"), \
+             patch("media_utils._nsfw_cache_get", return_value=None), \
+             patch("media_utils._nsfw_cache_put"), \
+             patch("media_utils._check_user_rate_limit", return_value=True), \
+             patch("media_utils._ocr_semaphore") as mock_sem:
+            mock_sem.acquire = AsyncMock()
+            mock_sem.release = MagicMock()
+
+            # Patch logger to capture calls
+            import media_utils
+            original_info = media_utils.logger.info
+            def capture_info(msg, *args, **kwargs):
+                log_calls.append(msg % args if args else msg)
+            media_utils.logger.info = capture_info
+
+            try:
+                await ocr_media_bytes(image_bytes, filename="test.png")
+            finally:
+                media_utils.logger.info = original_info
+
+        # Check that no log message contains "(GIF)"
+        gif_logs = [call for call in log_calls if "(GIF)" in call]
+        assert len(gif_logs) == 0, f"Static image should not log '(GIF)', got: {gif_logs}"

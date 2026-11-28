@@ -414,7 +414,7 @@ class AsyncTypeSafe:
                     "model": provider.model or target_model,
                     "messages": messages,
                     "temperature": 0.0,
-                    "max_tokens": 200,
+                    "max_tokens": config.CUSTOM_API_MAX_TOKENS,
                 }
 
                 try:
@@ -456,21 +456,48 @@ class AsyncTypeSafe:
                     last_exception = exc
                     continue
 
-                except (json.JSONDecodeError, ValueError, KeyError) as exc:
-                    logger.warning("Provider '%s' returned unparseable response: %s", provider.name, exc)
-                    self._put_provider_on_cooldown(provider)
-                    last_exception = exc
-                    continue
-
                 except TypeSafeAuthenticationError:
                     raise
 
                 except TypeSafeAPIError as exc:
                     raise
 
-                return self._build_evaluation_response(
-                    data, provider.model or target_model, questions
-                )
+                except TypeSafeError as exc:
+                    # Empty content, unparseable JSON, or missing answer keys —
+                    # treat as provider failure and fall back to next provider.
+                    logger.warning(
+                        "Provider '%s' returned unusable response: %s",
+                        provider.name,
+                        exc,
+                    )
+                    self._put_provider_on_cooldown(provider)
+                    last_exception = exc
+                    continue
+                except (json.JSONDecodeError, ValueError, KeyError) as exc:
+                    logger.warning("Provider '%s' returned unparseable response: %s", provider.name, exc)
+                    self._put_provider_on_cooldown(provider)
+                    last_exception = exc
+                    continue
+
+                # Build evaluation response inside try block so TypeSafeError
+                # from empty/unparseable JSON is caught and falls back to next provider
+                try:
+                    return self._build_evaluation_response(
+                        data, provider.model or target_model, questions
+                    )
+                except TypeSafeError as exc:
+                    logger.warning(
+                        "Provider '%s' returned unusable response body: %s",
+                        provider.name,
+                        exc,
+                    )
+                    self._put_provider_on_cooldown(provider)
+                    last_exception = exc
+                    continue
+
+                # Note: if _build_evaluation_response raises TypeSafeError
+                # (e.g., empty/unparseable JSON), it propagates up through
+                # the except clauses below and the provider is put on cooldown.
 
         if last_exception is not None:
             raise last_exception
@@ -629,15 +656,31 @@ class AsyncTypeSafe:
         return "\n".join(lines)
 
     def _parse_json_content(self, content: str) -> Dict[str, Any]:
-        """Safely parse JSON from model response, handling markdown code fences."""
-        if not content:
-            return {}
+        """Safely parse JSON from model response, handling markdown code fences and thinking blocks.
+
+        Strips <think>...</think> reasoning blocks (common in Reasoning/Thinking models)
+        and markdown ```json fences before extracting the innermost {...} object.
+
+        Raises TypeSafeError if content is empty or JSON cannot be parsed — the
+        caller must treat this as a provider failure and fall back to the next provider.
+        """
+        if not content or not content.strip():
+            raise TypeSafeError("Empty model response content (no text returned)")
 
         cleaned = content.strip()
+
+        # Strip <think>...</think> reasoning blocks (Reasoning/Thinking models)
+        cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
+
+        # Strip markdown code fences
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
         cleaned = re.sub(r"\s*```$", "", cleaned, flags=re.MULTILINE)
         cleaned = cleaned.strip()
 
+        if not cleaned:
+            raise TypeSafeError("Model response contained no parseable content after stripping think/code fences")
+
+        # Try parsing the whole cleaned string first
         try:
             data = json.loads(cleaned)
             if isinstance(data, dict) and "answers" in data:
@@ -647,9 +690,10 @@ class AsyncTypeSafe:
         except json.JSONDecodeError:
             pass
 
+        # Fallback: extract the innermost balanced {...} object
         start = cleaned.find("{")
         if start == -1:
-            return {}
+            raise TypeSafeError("No JSON object found in model response")
 
         depth = 0
         end = -1
@@ -663,7 +707,7 @@ class AsyncTypeSafe:
                     break
 
         if end == -1:
-            return {}
+            raise TypeSafeError("Unterminated JSON object in model response")
 
         json_str = cleaned[start:end]
         try:
@@ -672,10 +716,8 @@ class AsyncTypeSafe:
                 return data["answers"]
             if isinstance(data, dict):
                 return data
-        except json.JSONDecodeError:
-            pass
-
-        return {}
+        except json.JSONDecodeError as exc:
+            raise TypeSafeError(f"Failed to parse JSON from model response: {exc}")
 
     @staticmethod
     def _clamp_probability(value: Any) -> float:

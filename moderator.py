@@ -9,9 +9,11 @@ Handles:
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import logging
 import re
+from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from media_utils import extract_media_from_message
@@ -33,6 +35,38 @@ from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
 from container import create_container, create_container_view
 
 logger = logging.getLogger("moderator")
+
+# ---------------------------------------------------------------------------
+# Mid-Air Deduplication: per-message asyncio.Lock + LRU of punished message IDs
+# Prevents on_message and on_message_edit from punishing the same message twice.
+# ---------------------------------------------------------------------------
+_message_locks: "dict[int, asyncio.Lock]" = {}
+_message_locks_guard = asyncio.Lock()
+_PUNISHED_MESSAGE_LRU: "OrderedDict[int, None]" = OrderedDict()
+_PUNISHED_MESSAGE_MAX = 512
+_punished_lru_guard = asyncio.Lock()
+
+
+async def _get_message_lock(message_id: int) -> asyncio.Lock:
+    async with _message_locks_guard:
+        lock = _message_locks.get(message_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _message_locks[message_id] = lock
+        return lock
+
+
+async def _is_message_punished(message_id: int) -> bool:
+    async with _punished_lru_guard:
+        return message_id in _PUNISHED_MESSAGE_LRU
+
+
+async def _mark_message_punished(message_id: int) -> None:
+    async with _punished_lru_guard:
+        _PUNISHED_MESSAGE_LRU[message_id] = None
+        _PUNISHED_MESSAGE_LRU.move_to_end(message_id)
+        if len(_PUNISHED_MESSAGE_LRU) > _PUNISHED_MESSAGE_MAX:
+            _PUNISHED_MESSAGE_LRU.popitem(last=False)
 
 # ---------------------------------------------------------------------------
 # Local Pre-filter: short safe messages that never need API call (saves quota)
@@ -567,19 +601,25 @@ class MessageModerator:
                             logger.warning("Could not send recovery notice to mod-log channel %s: %s", mod_channel.id, send_exc)
 
     async def evaluate_message(
-        self, message: discord.Message, settings: GuildSettings
+        self,
+        message: discord.Message,
+        settings: GuildSettings,
+        precomputed_ocr_results: Optional[List[Tuple[str, float]]] = None,
     ) -> Tuple[Optional[TypeSafeEvaluationResponse], Optional[str], Optional[List[str]], float]:
         """Call TypeSafe Jev System One with dynamic in-context precedents.
 
         Returns (response, state_summary, ocr_texts, max_unsafe_score) where
         ocr_texts is a list of OCR-extracted text strings and max_unsafe_score is
         the max P(NSFW)+P(NSFL) across all images (0.0 = clean).
+
+        If precomputed_ocr_results is provided (from handle_message), reuses it
+        instead of calling extract_media_from_message again (avoids duplicate downloads).
         """
         recent_false_flags = await self.db.get_recent_false_flags(message.guild.id, limit=5)
 
-        # Extract OCR text + NSFW score from message attachments/stickers/embeds
-        ocr_results: Optional[List[Tuple[str, float]]] = None
-        if self.enable_image_moderation:
+        # Use precomputed OCR results if available (from handle_message), otherwise extract
+        ocr_results: Optional[List[Tuple[str, float]]] = precomputed_ocr_results
+        if ocr_results is None and self.enable_image_moderation:
             ocr_results = await extract_media_from_message(
                 message,
                 max_images=self.max_images_per_message,
@@ -753,7 +793,19 @@ class MessageModerator:
 
         Returns True if a moderation action was taken (message deleted),
         or False if message was allowed through (Tier 3 or error).
+
+        Uses mid-air dedup lock per message.id to prevent on_message and
+        on_message_edit from punishing the same message twice.
         """
+        # ------------------------------------------------------------------
+        # Mid-air dedup: acquire per-message lock; skip if already punished
+        # ------------------------------------------------------------------
+        lock = await _get_message_lock(message.id)
+        async with lock:
+            if await _is_message_punished(message.id):
+                logger.debug("Message %s already punished — skipping duplicate handling", message.id)
+                return False
+
         # ------------------------------------------------------------------
         # Declare ALL variables up front so NSFW fast-path and LLM path
         # both leave every variable defined for the punishment/DM/mod-log
@@ -817,6 +869,7 @@ class MessageModerator:
                 blocked_url,
             )
             await self._execute_url_block_action(message, guild, settings, blocked_url)
+            await _mark_message_punished(message.id)
             return True
 
         # 4. Local pre-filter: safe short content never calls API (saves quota)
@@ -924,7 +977,9 @@ class MessageModerator:
 
             # 5. Evaluate with TypeSafe AI inside try/except block
             try:
-                response, state_summary, ocr_texts_from_api, _ = await self.evaluate_message(message, settings)
+                response, state_summary, ocr_texts_from_api, _ = await self.evaluate_message(
+                    message, settings, precomputed_ocr_results=ocr_results
+                )
                 ocr_texts = ocr_texts_from_api or []
             except Exception as exc:
                 logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
@@ -993,6 +1048,7 @@ class MessageModerator:
         audit_reason = f"TypeSafe AI {tier_label}: {choice} (Threat: {threat_prob:.2f}, Conf: {confidence:.2f}, Noul: {noul:.2f})"
         try:
             await message.delete()
+            await _mark_message_punished(message.id)
         except (discord.Forbidden, discord.NotFound) as exc:
             logger.warning("Could not delete message %s: %s", message.id, exc)
 

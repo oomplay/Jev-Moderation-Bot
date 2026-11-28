@@ -24,6 +24,14 @@ from media_utils import extract_media_from_message
 
 TEST_MOD_DB = "test_moderator_data.db"
 
+_message_id_counter = 0
+
+
+def _next_message_id() -> int:
+    global _message_id_counter
+    _message_id_counter += 1
+    return 1000000 + _message_id_counter
+
 
 @pytest_asyncio.fixture
 async def db():
@@ -34,6 +42,21 @@ async def db():
     yield database
     if os.path.exists(TEST_MOD_DB):
         os.remove(TEST_MOD_DB)
+    # Clean up mid-air dedup state between tests
+    import moderator
+    moderator._PUNISHED_MESSAGE_LRU.clear()
+    moderator._message_locks.clear()
+
+
+@pytest_asyncio.fixture(autouse=True)
+def reset_mid_air_dedup():
+    """ล้างสถานะ mid-air dedup ก่อนและหลังแต่ละเทสต์"""
+    import moderator
+    moderator._PUNISHED_MESSAGE_LRU.clear()
+    moderator._message_locks.clear()
+    yield
+    moderator._PUNISHED_MESSAGE_LRU.clear()
+    moderator._message_locks.clear()
 
 
 def make_mock_message(
@@ -45,7 +68,7 @@ def make_mock_message(
     has_guild: bool = True,
 ):
     msg = AsyncMock(spec=discord.Message)
-    msg.id = 123456
+    msg.id = _next_message_id()
     msg.content = content
 
     # Author
@@ -814,3 +837,88 @@ def test_build_state_summary_with_embed_text():
     assert "คลิปตลกแมว" in summary
     assert "นี่คือคำอธิบายจาก Reddit" in summary
     assert "ดูคลิปนี้สิ" in summary
+
+
+# ---------------------------------------------------------------------------
+# Old Message Edit (>5 min) — Case (ค): Content changed regardless of age
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_old_message_edit_insult_detected(db: Database):
+    """แก้ข้อความเก่าอายุเกิน 5 นาทีเป็นคำด่า → ตรวจจับได้ (case ค: ไม่จำกัดอายุ 30 วินาที)."""
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    moderator = MessageModerator(client=client, db=db)
+
+    guild_id = 100
+    author_id = 200
+
+    mod_channel = AsyncMock(spec=discord.TextChannel)
+    mod_channel.id = 999
+    mod_channel.send = AsyncMock()
+    perms = MagicMock(spec=discord.Permissions)
+    perms.view_channel = True
+    perms.send_messages = True
+    perms.embed_links = True
+    mod_channel.permissions_for = MagicMock(return_value=perms)
+    await db.set_mod_log_channel(guild_id, 999)
+
+    # Create a message that is OLD (6 minutes ago) but content changed to insult
+    old_msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="คุณโง่มาก")
+    # Override created_at to be 6 minutes ago
+    old_msg.created_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=6)
+    old_msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+    # Mock OCR to return empty (no images)
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("IMPOLITE", 0.98, 0.97))
+        was_moderated = await moderator.handle_message(old_msg)
+
+    # Should be moderated despite age > 30s (content changed → case ค)
+    assert was_moderated is True
+    old_msg.delete.assert_called_once()
+    client.evaluate.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Mid-Air Dedup: on_message and on_message_edit collide — no double punishment
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_mid_air_dedup_no_double_punishment(db: Database):
+    """on_message และ on_message_edit ชนกัน message id เดียวกัน → ลงโทษครั้งเดียว."""
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    moderator = MessageModerator(client=client, db=db)
+
+    guild_id = 100
+    author_id = 200
+
+    mod_channel = AsyncMock(spec=discord.TextChannel)
+    mod_channel.id = 999
+    mod_channel.send = AsyncMock()
+    perms = MagicMock(spec=discord.Permissions)
+    perms.view_channel = True
+    perms.send_messages = True
+    perms.embed_links = True
+    mod_channel.permissions_for = MagicMock(return_value=perms)
+    await db.set_mod_log_channel(guild_id, 999)
+
+    msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="คำด่า")
+    msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("IMPOLITE", 0.98, 0.97))
+
+        # First call (on_message) → punished
+        result1 = await moderator.handle_message(msg)
+        assert result1 is True
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+
+        # Second call (on_message_edit, same message id) → skipped by dedup
+        result2 = await moderator.handle_message(msg)
+        assert result2 is False  # Already punished, skipped
+        assert await db.get_active_offense_count(guild_id, author_id) == 1  # Still 1 offense
+
+    # delete should only be called once
+    assert msg.delete.call_count == 1

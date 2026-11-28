@@ -96,6 +96,11 @@ CUSTOM_API_3_MODEL=
 # Global timeout for all provider requests in seconds (default: 5.0)
 CUSTOM_API_TIMEOUT=5.0
 
+# Max tokens for AI responses (default: 1024 — Reasoning/Thinking models need
+# enough budget to complete internal thinking before emitting JSON; too low
+# causes finish_reason="length" → empty/truncated content → silent POLITE 0.00)
+CUSTOM_API_MAX_TOKENS=1024
+
 # Image moderation settings
 ENABLE_IMAGE_MODERATION=true
 MAX_IMAGES_PER_MESSAGE=2
@@ -251,6 +256,27 @@ All image downloading (attachments, stickers, embed previews) is restricted to *
 - `images-ext-*.discordapp.net`
 
 Any other URL (including user-supplied links, IP grabbers, or external hosts) is **rejected immediately without making an HTTP request**, preventing SSRF and IP-grabber attacks.
+
+### Delayed Link Previews & Edit Moderation (`on_message_edit`)
+
+Discord populates `message.embeds` **after** `on_message` fires (0.5–2 seconds later) for links from Tenor, X/Twitter, Reddit, YouTube, Imgur, etc. The bot handles this with:
+
+| Case | Condition | Action |
+|------|-----------|--------|
+| (ก) | Content unchanged AND no new embeds | Skip immediately — no API call |
+| (ข) | Content unchanged but new embeds appeared | Re-moderate if message age < 30 seconds |
+| (ค) | Content changed (regardless of age) | Always re-moderate (politeness + URL Guard) |
+
+**Edit Debounce**: 1.0 second per message.id — rapid re-edits collapse to a single check.
+**Edit Rate Limit**: Max 3 edit-checks per 30 seconds per user_id.
+**Mid-Air Deduplication**: Per-message `asyncio.Lock` + LRU of punished message IDs (max 512) prevents `on_message` and `on_message_edit` from punishing the same message twice.
+
+### Clean Shutdown
+
+Press `Ctrl+C` to initiate a clean shutdown:
+- `httpx.AsyncClient` connection pool is closed
+- OCR engine reference is released
+- `bot.close()` is called via `super().close()`
 
 ### DM & Mod-Log When Profanity Detected in Image
 

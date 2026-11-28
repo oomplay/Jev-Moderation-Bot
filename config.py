@@ -38,6 +38,11 @@ CUSTOM_API_CONNECT_TIMEOUT: float = float(os.environ.get("CUSTOM_API_CONNECT_TIM
 # Max number of providers to try per single message (prevent API cost explosion)
 CUSTOM_API_MAX_ATTEMPTS: int = int(os.environ.get("CUSTOM_API_MAX_ATTEMPTS", "2"))
 
+# Max tokens for AI responses (Reasoning/Thinking models need enough budget
+# to complete their internal thinking before emitting JSON; too low causes
+# finish_reason="length" and empty/truncated content → silent POLITE 0.00)
+CUSTOM_API_MAX_TOKENS: int = int(os.environ.get("CUSTOM_API_MAX_TOKENS", "1024"))
+
 # Profiler switch — when False, profiler.py will NOT call AI (saves API cost)
 ENABLE_PROFILER: bool = os.environ.get("ENABLE_PROFILER", "false").lower() == "true"
 
