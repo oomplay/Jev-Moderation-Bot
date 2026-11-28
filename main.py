@@ -88,9 +88,7 @@ class JevModerationBot(commands.Bot):
             AppealApproveButton,
             AppealRejectButton,
         )
-        bot.add_dynamic_item(AppealSubmitButton)
-        bot.add_dynamic_item(AppealApproveButton)
-        bot.add_dynamic_item(AppealRejectButton)
+        self.add_dynamic_items(AppealSubmitButton, AppealApproveButton, AppealRejectButton)
         logger.info("Appeal System DynamicItem components registered (RAM = 0 KB).")
         logger.info(
             "Channel config loaded: %d ignored channels, %d invite-allowed channels",

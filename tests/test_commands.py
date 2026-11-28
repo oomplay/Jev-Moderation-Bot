@@ -400,3 +400,72 @@ async def test_on_message_direct_message_processes_commands():
         await on_message(msg)
         mock_process.assert_called_once_with(msg)
 
+
+# ---------------------------------------------------------------------------
+# setup_hook — DynamicItem registration (Bugfix: add_dynamic_item → add_dynamic_items)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_setup_hook_registers_all_appeal_dynamic_items(monkeypatch, tmp_path):
+    """setup_hook() ลงทะเบียน DynamicItem ทั้ง 3 ตัวผ่าน self.add_dynamic_items() โดยไม่โยน AttributeError"""
+    from main import JevModerationBot
+    import main
+    import database
+
+    # ใช้ Database ทดสอบกับไฟล์ชั่วคราว
+    test_db_path = str(tmp_path / "test_setup_hook.db")
+    test_db = database.Database(db_path=test_db_path)
+    await test_db.init_db()
+
+    # แทนที่ db_instance เพื่อไม่ให้ setup_hook เขียนฐานข้อมูลจริง
+    monkeypatch.setattr(main, "db_instance", test_db)
+
+    # Mock ทุก dependency ที่มี side effect ใน setup_hook
+    async def fake_init_media_temp_dir():
+        pass
+
+    def fake_load_channel_config():
+        pass
+
+    async def fake_get_ocr_engine():
+        return None
+
+    async def fake_get_nsfw_session():
+        return None
+
+    monkeypatch.setattr(main.media_utils, "_init_media_temp_dir", fake_init_media_temp_dir)
+    import moderator as moderator_module
+    monkeypatch.setattr(moderator_module, "_load_channel_config", fake_load_channel_config)
+    monkeypatch.setattr(main.media_utils, "_get_ocr_engine", fake_get_ocr_engine)
+    monkeypatch.setattr(main.media_utils, "_get_nsfw_session", fake_get_nsfw_session)
+
+    # ปิดการโหลด OCR/NSFW ใน setup_hook (กันไม่ให้พยายามโหลดโมデルจริง)
+    monkeypatch.setattr(main.config, "ENABLE_IMAGE_MODERATION", False)
+    monkeypatch.setattr(main.config, "ENABLE_NSFW_DETECTION", False)
+
+    # สร้างบอทจริง (ไม่ใช่ MagicMock)
+    test_bot = JevModerationBot()
+
+    # Spy on add_dynamic_items เพื่อตรวจสอบว่าถูกเรียกกับคลาสอะไรบ้าง
+    called_items: list = []
+
+    def spy_add_dynamic_items(*items):
+        called_items.extend(items)
+
+    monkeypatch.setattr(test_bot, "add_dynamic_items", spy_add_dynamic_items)
+
+    # เรียก setup_hook
+    await test_bot.setup_hook()
+
+    # ยืนยันว่า add_dynamic_items ถูกเรียกกับปุ่มทั้ง 3 ตัว
+    assert len(called_items) == 3, f"คาดหวัง 3 items ได้ {len(called_items)}: {called_items}"
+
+    from views import AppealSubmitButton, AppealApproveButton, AppealRejectButton
+
+    assert AppealSubmitButton in called_items, "AppealSubmitButton ไม่ถูกลงทะเบียน"
+    assert AppealApproveButton in called_items, "AppealApproveButton ไม่ถูกลงทะเบียน"
+    assert AppealRejectButton in called_items, "AppealRejectButton ไม่ถูกลงทะเบียน"
+
+    # ปิด bot instance ที่สร้างขึ้น
+    await test_bot.close()
+
