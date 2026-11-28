@@ -16,6 +16,7 @@ import sys
 import time
 import typing
 from typing import Literal, Optional
+from database import db_instance
 
 import discord
 from discord import app_commands
@@ -57,6 +58,20 @@ class JevModerationBot(commands.Bot):
         await db_instance.init_db()
         logger.info("Connected to database successfully.")
 
+        # Refresh channel ignore / invite-allowed config from .env
+        from moderator import _load_channel_config, _IGNORED_CHANNEL_SET, _INVITE_ALLOWED_CHANNEL_SET
+        _load_channel_config()
+        logger.info(
+            "Channel config loaded: %d ignored channels, %d invite-allowed channels",
+            len(_IGNORED_CHANNEL_SET),
+            len(_INVITE_ALLOWED_CHANNEL_SET),
+        )
+
+        # Start background DB retention cleanup task
+        global _db_cleanup_task
+        _db_cleanup_task = asyncio.create_task(_db_cleanup_loop())
+        logger.info("Background DB retention cleanup task started (every 24 hours).")
+
         # Preload OpenThai 2.2 LineEngine OCR engine if image moderation is enabled
         if config.ENABLE_IMAGE_MODERATION:
             try:
@@ -78,8 +93,19 @@ class JevModerationBot(commands.Bot):
         logger.info("Bot is ready as %s (ID: %s)", self.user, self.user.id if self.user else "N/A")
 
     async def close(self) -> None:
-        """Clean shutdown: close httpx client and OCR engine workers."""
+        """Clean shutdown: close httpx client, OCR engine, and background tasks."""
         logger.info("Shutting down bot — closing httpx client and OCR engine...")
+
+        # Cancel background DB cleanup task
+        global _db_cleanup_task
+        if _db_cleanup_task is not None and not _db_cleanup_task.done():
+            _db_cleanup_task.cancel()
+            try:
+                await _db_cleanup_task
+            except asyncio.CancelledError:
+                pass
+            logger.info("Background DB cleanup task cancelled.")
+
         try:
             await typesafe_client.close()
             logger.info("httpx.AsyncClient closed.")
@@ -97,6 +123,32 @@ class JevModerationBot(commands.Bot):
 
 
 bot = JevModerationBot()
+
+# ---------------------------------------------------------------------------
+# Background DB retention cleanup task (runs every 24 hours)
+# ---------------------------------------------------------------------------
+_db_cleanup_task: Optional[asyncio.Task[None]] = None
+
+
+async def _db_cleanup_loop() -> None:
+    """Background task: run DB retention cleanup every 24 hours."""
+    while True:
+        try:
+            await asyncio.sleep(24 * 60 * 60)  # 24 hours
+            retention_days = config.DB_MESSAGE_RETENTION_DAYS
+            if retention_days > 0:
+                deleted = await db_instance.cleanup_old_records(retention_days)
+                logger.info(
+                    "Scheduled DB retention cleanup: deleted %d rows older than %d day(s)",
+                    deleted,
+                    retention_days,
+                )
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.exception("Error in DB retention cleanup loop: %s", exc)
+            await asyncio.sleep(60 * 5)  # wait 5 min before retrying on error
+
 
 # ---------------------------------------------------------------------------
 # on_message_edit dedup / debounce / rate-limit state

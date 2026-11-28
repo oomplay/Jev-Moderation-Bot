@@ -87,6 +87,8 @@ def make_mock_message(
     channel.id = 300
     channel.name = "general"
     channel.mention = "<#300>"
+    channel.is_nsfw = MagicMock(return_value=False)
+    channel.parent_id = None
     msg.channel = channel
 
     # Guild
@@ -103,6 +105,7 @@ def make_mock_message(
         perms.view_channel = True
         perms.send_messages = True
         perms.embed_links = True
+        perms.administrator = False
         channel.permissions_for = MagicMock(return_value=perms)
         guild.me = bot_member
 
@@ -922,3 +925,314 @@ async def test_mid_air_dedup_no_double_punishment(db: Database):
 
     # delete should only be called once
     assert msg.delete.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# IGNORED_CHANNEL_IDS — Channel and Thread Skip Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_ignored_channel_skipped(db: Database):
+    """(ก) ข้อความในห้องที่อยู่ใน IGNORED_CHANNEL_IDS → ข้ามทันที 100%."""
+    import config
+    import moderator as moderator_module
+    orig_ignored = config.IGNORED_CHANNEL_IDS
+    config.IGNORED_CHANNEL_IDS = "999"
+    moderator_module._load_channel_config()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="คำด่า")
+        msg.channel.id = 999  # In ignored list
+        msg.guild.get_channel = MagicMock(return_value=AsyncMock())
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            result = await mod.handle_message(msg)
+
+        assert result is False  # Skipped entirely
+        client.evaluate.assert_not_called()
+        msg.delete.assert_not_called()
+    finally:
+        config.IGNORED_CHANNEL_IDS = orig_ignored
+        moderator_module._load_channel_config()
+
+
+@pytest.mark.asyncio
+async def test_ignored_channel_thread_skipped(db: Database):
+    """(ก) Thread ในห้องที่อยู่ใน IGNORED_CHANNEL_IDS → ข้ามทันที (เช็ค parent_id)."""
+    import config
+    import moderator as moderator_module
+    orig_ignored = config.IGNORED_CHANNEL_IDS
+    config.IGNORED_CHANNEL_IDS = "888"
+    moderator_module._load_channel_config()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="คำด่า")
+        msg.channel.id = 777  # Thread channel ID (not in ignored list)
+        msg.channel.parent_id = 888  # Parent IS in ignored list
+        msg.guild.get_channel = MagicMock(return_value=AsyncMock())
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]):
+            result = await mod.handle_message(msg)
+
+        assert result is False  # Skipped because parent is ignored
+        client.evaluate.assert_not_called()
+        msg.delete.assert_not_called()
+    finally:
+        config.IGNORED_CHANNEL_IDS = orig_ignored
+        moderator_module._load_channel_config()
+
+
+# ---------------------------------------------------------------------------
+# ALLOW_NSFW_IN_AGE_RESTRICTED — Age-Restricted Channel NSFW Bypass
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_nsfw_in_age_restricted_channel_not_deleted(db: Database):
+    """(ข) รูป NSFW ในห้อง is_nsfw() == True + ALLOW_NSFW_IN_AGE_RESTRICTED=True → ไม่ลบ."""
+    import config
+    orig_allow = config.ALLOW_NSFW_IN_AGE_RESTRICTED
+    config.ALLOW_NSFW_IN_AGE_RESTRICTED = True
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        moderator = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
+        msg.channel.is_nsfw = MagicMock(return_value=True)  # Age-restricted
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.95)]):
+            result = await moderator.handle_message(msg)
+
+        assert result is False  # NOT deleted (NSFW bypassed)
+        msg.delete.assert_not_called()
+        client.evaluate.assert_not_called()
+        assert await db.get_active_offense_count(guild_id, author_id) == 0
+    finally:
+        config.ALLOW_NSFW_IN_AGE_RESTRICTED = orig_allow
+
+
+@pytest.mark.asyncio
+async def test_nsfw_in_normal_channel_still_deleted(db: Database):
+    """(ข) รูป NSFW ในห้องปกติ (is_nsfw=False) → ยังคงถูกลบตามปกติ."""
+    import config
+    orig_allow = config.ALLOW_NSFW_IN_AGE_RESTRICTED
+    config.ALLOW_NSFW_IN_AGE_RESTRICTED = True
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        client.model = "jev-latest"
+        moderator = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
+        msg.channel.is_nsfw = MagicMock(return_value=False)  # Normal channel
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80)]):
+            result = await moderator.handle_message(msg)
+
+        assert result is True  # Deleted normally
+        msg.delete.assert_called_once()
+        client.evaluate.assert_not_called()
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+    finally:
+        config.ALLOW_NSFW_IN_AGE_RESTRICTED = orig_allow
+
+
+# ---------------------------------------------------------------------------
+# INVITE_ALLOWED_CHANNEL_IDS — Invite Bypass
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_invite_blocked_in_normal_channel(db: Database):
+    """(ค) discord.gg ในห้องทั่วไป → ถูกลบ (BLOCK_DISCORD_INVITES=True)."""
+    import config
+    orig_invites = config.BLOCK_DISCORD_INVITES
+    config.BLOCK_DISCORD_INVITES = True
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        moderator = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                content="เข้าร่วม https://discord.gg/abc123def")
+        msg.channel.id = 555  # NOT in invite-allowed list
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        was_moderated = await moderator.handle_message(msg)
+
+        assert was_moderated is True
+        msg.delete.assert_called_once()
+        client.evaluate.assert_not_called()
+        assert await db.get_active_offense_count(guild_id, author_id) == 1
+    finally:
+        config.BLOCK_DISCORD_INVITES = orig_invites
+
+
+@pytest.mark.asyncio
+async def test_invite_allowed_in_partner_channel(db: Database):
+    """(ค) discord.gg ในห้อง INVITE_ALLOWED_CHANNEL_IDS → ไม่ลบ."""
+    import config
+    import moderator as moderator_module
+    orig_invites = config.BLOCK_DISCORD_INVITES
+    orig_allowed = config.INVITE_ALLOWED_CHANNEL_IDS
+    config.BLOCK_DISCORD_INVITES = True
+    config.INVITE_ALLOWED_CHANNEL_IDS = "444"
+    moderator_module._load_channel_config()
+
+    try:
+        client = AsyncMock(spec=AsyncTypeSafe)
+        mod = MessageModerator(client=client, db=db)
+
+        guild_id = 100
+        author_id = 200
+
+        mod_channel = AsyncMock(spec=discord.TextChannel)
+        mod_channel.id = 999
+        mod_channel.send = AsyncMock()
+        perms = MagicMock(spec=discord.Permissions)
+        perms.view_channel = True
+        perms.send_messages = True
+        perms.embed_links = True
+        perms.administrator = False
+        mod_channel.permissions_for = MagicMock(return_value=perms)
+        await db.set_mod_log_channel(guild_id, 999)
+
+        msg = make_mock_message(guild_id=guild_id, author_id=author_id,
+                                content="เข้าร่วม https://discord.gg/partner123")
+        msg.channel.id = 444  # IN invite-allowed list
+        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+        was_moderated = await mod.handle_message(msg)
+
+        assert was_moderated is False  # NOT blocked by URL Guard
+        msg.delete.assert_not_called()
+        # LLM evaluation IS called (message passes through to AI), but returns POLITE → allowed
+        client.evaluate.assert_called_once()
+    finally:
+        config.BLOCK_DISCORD_INVITES = orig_invites
+        config.INVITE_ALLOWED_CHANNEL_IDS = orig_allowed
+        moderator_module._load_channel_config()
+
+
+# ---------------------------------------------------------------------------
+# DB Retention Cleanup Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_cleanup_old_records_deletes_only_old_messages(db: Database):
+    """(ง) cleanup_old_records ลบเฉพาะข้อความเก่าเกิน 30 วัน เก็บข้อความใหม่และ Pardon."""
+    from datetime import datetime, timedelta, timezone
+
+    guild_id = 100
+    user_id = 200
+
+    # Insert an OLD message (31 days ago)
+    old_date = (datetime.now(timezone.utc) - timedelta(days=31)).isoformat()
+    await db.save_user_message(
+        guild_id=guild_id, channel_id=300, user_id=user_id,
+        message_id=1001, content="old message", created_at=old_date,
+    )
+
+    # Insert a NEW message (1 day ago)
+    new_date = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    await db.save_user_message(
+        guild_id=guild_id, channel_id=300, user_id=user_id,
+        message_id=1002, content="new message", created_at=new_date,
+    )
+
+    # Record an offense and pardon it (should be preserved)
+    off_id, _ = await db.record_offense(
+        guild_id=guild_id, user_id=user_id, channel_id=300,
+        message_content="pardoned offense", state_summary="context",
+        classification="IMPOLITE", confidence=0.9, noul=0.8,
+        action_taken="TIMEOUT_10M",
+    )
+    await db.pardon_offense(off_id, moderator_id=999, notes="Test pardon")
+
+    # Verify before cleanup
+    old_msgs = await db.get_user_recent_messages(guild_id, user_id, limit=50)
+    assert len(old_msgs) == 2  # old + new
+
+    # Run cleanup with 30 days retention
+    deleted = await db.cleanup_old_records(retention_days=30)
+
+    # Should delete only the old message (1 row)
+    assert deleted == 1
+
+    # Verify: new message still exists, old message is gone
+    remaining = await db.get_user_recent_messages(guild_id, user_id, limit=50)
+    assert len(remaining) == 1
+    assert remaining[0]["message_id"] == 1002
+    assert remaining[0]["content"] == "new message"
+
+    # Verify: Pardon feedback is preserved
+    feedback = await db.get_feedback_records(guild_id)
+    assert len(feedback) == 1
+    assert feedback[0]["feedback_type"] == "FALSE_FLAG"
+
+    # Verify: offense record is preserved
+    offenses = await db.get_user_offenses(guild_id, user_id)
+    assert len(offenses) == 1
+    assert offenses[0]["status"] == "PARDONED"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_old_records_disabled_when_zero(db: Database):
+    """(ง) retention_days=0 → ไม่ลบอะไรเลย คืนค่า 0."""
+    deleted = await db.cleanup_old_records(retention_days=0)
+    assert deleted == 0

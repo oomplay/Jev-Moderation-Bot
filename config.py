@@ -80,6 +80,22 @@ CONTAINER_FOOTER: str = os.environ.get("CONTAINER_FOOTER", "Built by [@brainstor
 BLOCK_DISCORD_INVITES: bool = os.environ.get("BLOCK_DISCORD_INVITES", "false").lower() == "true"
 BLOCKED_DOMAINS: str = os.environ.get("BLOCKED_DOMAINS", "")
 
+# Channel IDs (comma-separated) whose messages are completely skipped from moderation.
+# Useful for bot-command channels, music/game bot channels, etc.
+IGNORED_CHANNEL_IDS: str = os.environ.get("IGNORED_CHANNEL_IDS", "")
+
+# If True and the channel is marked Age-Restricted (18+) in Discord,
+# skip NSFW image detection for that channel (URL guard + text moderation still apply).
+ALLOW_NSFW_IN_AGE_RESTRICTED: bool = os.environ.get("ALLOW_NSFW_IN_AGE_RESTRICTED", "true").lower() == "true"
+
+# Channel IDs (comma-separated) where Discord invite links (discord.gg, etc.) are allowed.
+# Useful for partner/promotion channels.
+INVITE_ALLOWED_CHANNEL_IDS: str = os.environ.get("INVITE_ALLOWED_CHANNEL_IDS", "")
+
+# Auto DB retention cleanup: delete chat history older than this many days.
+# Set to 0 to disable automatic cleanup.
+DB_MESSAGE_RETENTION_DAYS: int = int(os.environ.get("DB_MESSAGE_RETENTION_DAYS", "30"))
+
 
 @dataclass
 class ProviderConfig:

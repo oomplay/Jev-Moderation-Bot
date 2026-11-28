@@ -6,11 +6,14 @@ TypeSafe AI feedback memory for real-time in-context learning.
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import aiosqlite
+
+logger = logging.getLogger("database")
 
 DEFAULT_DB_PATH = os.environ.get("DATABASE_PATH", "bot_data.db")
 
@@ -508,6 +511,43 @@ class Database:
             )
             await db.commit()
             return cursor.rowcount
+
+    async def cleanup_old_records(self, retention_days: int = 30) -> int:
+        """ลบประวัติข้อความแชทเก่าสำหรับบริบทที่อายุเกิน retention_days วัน.
+
+        ห้ามลบตัวอย่างที่แอดมินกด Pardon สอนบอทไว้ (moderation_feedback)
+        และห้ามลบประวัติความผิด (user_offenses) — ลบเฉพาะ user_messages เท่านั้น.
+        รัน PRAGMA optimize เพื่อรักษาประสิทธิภาพของ SQLite.
+
+        Returns the number of deleted rows.
+        """
+        if retention_days <= 0:
+            logger.info("DB retention cleanup disabled (retention_days=0), skipping.")
+            return 0
+
+        deleted = 0
+        async with aiosqlite.connect(self.db_path) as db:
+            # ลบเฉพาะ user_messages ที่เก่ากว่า retention_days วัน
+            # เก็บ moderation_feedback (Pardon examples) และ user_offenses ไว้ครบ
+            cursor = await db.execute(
+                """
+                DELETE FROM user_messages
+                WHERE created_at < datetime('now', '-' || ? || ' days');
+                """,
+                (retention_days,),
+            )
+            deleted = cursor.rowcount or 0
+
+            # รัน PRAGMA optimize เพื่อรักษาประสิทธิภาพของ SQLite
+            await db.execute("PRAGMA optimize;")
+            await db.commit()
+
+        logger.info(
+            "DB retention cleanup: deleted %d message rows older than %d day(s)",
+            deleted,
+            retention_days,
+        )
+        return deleted
 
 
 db_instance = Database()

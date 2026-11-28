@@ -97,6 +97,39 @@ _DISCORD_INVITE_RE = re.compile(
 # Rebuilt dynamically in _extract_blocked_url to allow runtime config changes
 _BLOCKED_DOMAIN_SET: set[str] = set()
 
+# Channel IDs whose messages are completely skipped from moderation
+_IGNORED_CHANNEL_SET: set[int] = set()
+
+# Channel IDs where Discord invite links are allowed
+_INVITE_ALLOWED_CHANNEL_SET: set[int] = set()
+
+
+def _load_channel_config() -> None:
+    """Load IGNORED_CHANNEL_IDS and INVITE_ALLOWED_CHANNEL_IDS from config into module sets.
+
+    Called at module import and can be re-called to refresh config changes.
+    """
+    _IGNORED_CHANNEL_SET.clear()
+    _INVITE_ALLOWED_CHANNEL_SET.clear()
+    for raw in _config.IGNORED_CHANNEL_IDS.split(","):
+        raw = raw.strip()
+        if raw:
+            try:
+                _IGNORED_CHANNEL_SET.add(int(raw))
+            except ValueError:
+                logger.warning("Invalid channel ID in IGNORED_CHANNEL_IDS: %r", raw)
+    for raw in _config.INVITE_ALLOWED_CHANNEL_IDS.split(","):
+        raw = raw.strip()
+        if raw:
+            try:
+                _INVITE_ALLOWED_CHANNEL_SET.add(int(raw))
+            except ValueError:
+                logger.warning("Invalid channel ID in INVITE_ALLOWED_CHANNEL_IDS: %r", raw)
+
+
+# Load channel config at module import time
+_load_channel_config()
+
 
 def _is_locally_safe_content(content: str) -> bool:
     """ตรวจสอบว่าเป็นเนื้อหาที่ปลอดภัยแน่นอน ไม่ต้องเรียก API.
@@ -128,13 +161,29 @@ def _is_locally_safe_content(content: str) -> bool:
     return False
 
 
-def _extract_blocked_url(message: discord.Message) -> Optional[str]:
+def _extract_blocked_url(
+    message: discord.Message,
+    channel_id: Optional[int] = None,
+    guild: Optional[discord.Guild] = None,
+    author_permissions: Optional[discord.Permissions] = None,
+    guild_invites_cache: Optional[set[str]] = None,
+) -> Optional[str]:
     """ตรวจสอบว่าข้อความมีลิงก์ที่ตรงกับกฎบล็อกในเครื่องหรือไม่.
 
     คืนค่า URL ที่ถูกบล็อกเป็นตัวแรกที่พบ, หรือ None ถ้าไม่มี.
     ตรวจสอบทั้ง:
       1. โดเมนใน BLOCKED_DOMAINS (ถ้าตั้งค่าไว้)
       2. Discord invite links (ถ้า BLOCK_DISCORD_INVITES=true)
+         - ยกเว้นห้องใน INVITE_ALLOWED_CHANNEL_IDS
+         - ยกเว้นแอดมินโพสต์
+         - ยกเว้นลิงก์เชิญของเซิร์ฟเวอร์ตัวเอง (ตรวจจาก guild.invites())
+
+    Args:
+        message: Discord message object.
+        channel_id: Override channel ID (defaults to message.channel.id).
+        guild: Guild object for checking same-server invites.
+        author_permissions: Author's permissions in the channel (for admin check).
+        guild_invites_cache: Pre-fetched set of invite codes from this guild.
     """
     content = message.content or ""
     urls = _URL_RE.findall(content)
@@ -143,6 +192,15 @@ def _extract_blocked_url(message: discord.Message) -> Optional[str]:
     blocked_domains = {
         d.strip().lower() for d in _config.BLOCKED_DOMAINS.split(",") if d.strip()
     }
+
+    # Determine effective channel ID
+    effective_channel_id = channel_id if channel_id is not None else message.channel.id
+
+    # Check if this channel allows invites
+    invite_channel_allowed = effective_channel_id in _INVITE_ALLOWED_CHANNEL_SET
+
+    # Check if author is administrator
+    author_is_admin = bool(author_permissions and author_permissions.administrator)
 
     for url in urls:
         try:
@@ -159,8 +217,33 @@ def _extract_blocked_url(message: discord.Message) -> Optional[str]:
 
         # Check Discord invites
         if _config.BLOCK_DISCORD_INVITES and _DISCORD_INVITE_RE.match(url):
+            # Skip blocking if channel allows invites
+            if invite_channel_allowed:
+                continue
+            # Skip blocking if author is administrator
+            if author_is_admin:
+                continue
+            # Skip blocking if invite is from the same guild (checked via guild.invites())
+            if guild is not None and guild_invites_cache is not None:
+                invite_code = _extract_invite_code(url)
+                if invite_code and invite_code in guild_invites_cache:
+                    continue
             return url
 
+    return None
+
+
+def _extract_invite_code(url: str) -> Optional[str]:
+    """สกัดรหัสเชิญจากลิงก์ Discord invite."""
+    try:
+        match = _DISCORD_INVITE_RE.search(url)
+        if match:
+            # The invite code is the last path segment
+            path_parts = url.rstrip("/").split("/")
+            if path_parts:
+                return path_parts[-1]
+    except Exception:
+        pass
     return None
 
 
@@ -850,6 +933,19 @@ class MessageModerator:
         if message.author.bot or not message.guild:
             return False
 
+        # 1b. Ignore channels in IGNORED_CHANNEL_IDS (including thread parent_id)
+        effective_channel_id = message.channel.id
+        parent_id = getattr(message.channel, "parent_id", None)
+        if effective_channel_id in _IGNORED_CHANNEL_SET or (
+            parent_id is not None and parent_id in _IGNORED_CHANNEL_SET
+        ):
+            logger.debug(
+                "Skip moderation — channel %s (parent=%s) is in IGNORED_CHANNEL_IDS",
+                effective_channel_id,
+                parent_id,
+            )
+            return False
+
         # 2. Retrieve guild settings
         guild = message.guild
         settings = await self.db.get_guild_settings(guild.id)
@@ -860,7 +956,23 @@ class MessageModerator:
             return False
 
         # 3b. Local URL Guard — blocked domains / Discord invites (no LLM API cost)
-        blocked_url = _extract_blocked_url(message)
+        # Pre-fetch guild invites for same-server invite bypass
+        guild_invites_cache: set[str] = set()
+        if _config.BLOCK_DISCORD_INVITES:
+            try:
+                guild_invites = await guild.invites()
+                guild_invites_cache = {invite.code for invite in guild_invites if invite.code}
+            except Exception as exc:
+                logger.debug("Could not fetch guild invites for same-server bypass: %s", exc)
+
+        channel_perms = message.channel.permissions_for(message.author) if hasattr(message.channel, "permissions_for") else None
+        blocked_url = _extract_blocked_url(
+            message,
+            channel_id=effective_channel_id,
+            guild=guild,
+            author_permissions=channel_perms,
+            guild_invites_cache=guild_invites_cache,
+        )
         if blocked_url:
             logger.warning(
                 "Local URL Guard blocked message %s in guild %s: %s",
@@ -880,11 +992,27 @@ class MessageModerator:
             return False
 
         # ------------------------------------------------------------------
+        # Age-Restricted NSFW bypass: if channel is 18+ and ALLOW_NSFW_IN_AGE_RESTRICTED,
+        # skip NSFW image detection (URL guard + text moderation still apply).
+        # ------------------------------------------------------------------
+        skip_nsfw = False
+        if _config.ALLOW_NSFW_IN_AGE_RESTRICTED:
+            try:
+                if getattr(message.channel, "is_nsfw", lambda: False)():
+                    skip_nsfw = True
+                    logger.info(
+                        "NSFW detection bypassed for age-restricted channel %s",
+                        message.channel.id,
+                    )
+            except Exception:
+                pass
+
+        # ------------------------------------------------------------------
         # Extract OCR + NSFW FIRST (before LLM) so we can skip LLM entirely
         # when NSFW threshold is exceeded — ZERO LLM HTTP requests in that case.
         # ------------------------------------------------------------------
         ocr_results: Optional[List[Tuple[str, float]]] = None
-        if self.enable_image_moderation:
+        if self.enable_image_moderation and not skip_nsfw:
             ocr_results = await extract_media_from_message(
                 message,
                 max_images=self.max_images_per_message,

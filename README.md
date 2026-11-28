@@ -224,11 +224,19 @@ When enabled, the bot checks every message for blocked URLs **before** calling a
 | :--- | :--- | :--- |
 | `BLOCK_DISCORD_INVITES` | `false` | Block Discord invite links (`discord.gg`, `discord.com/invite`, `discordapp.com/invite`) |
 | `BLOCKED_DOMAINS` | `""` | Comma-separated list of blocked domains (e.g. `banned-18plus.com, scam-site.com`) |
+| `IGNORED_CHANNEL_IDS` | `""` | Comma-separated channel IDs to skip from ALL moderation (bot/music/game channels) |
+| `ALLOW_NSFW_IN_AGE_RESTRICTED` | `true` | Skip NSFW image detection in Discord age-restricted (18+) channels (URL guard + text still apply) |
+| `INVITE_ALLOWED_CHANNEL_IDS` | `""` | Comma-separated channel IDs where Discord invites are allowed (partner/promotion) |
+| `DB_MESSAGE_RETENTION_DAYS` | `30` | Auto-delete chat history older than N days (0 = disable) |
 
 **Example `.env`:**
 ```env
 BLOCK_DISCORD_INVITES=true
 BLOCKED_DOMAINS=banned-18plus.com, scam-site.com, phishing-example.net
+IGNORED_CHANNEL_IDS="111111111111111111, 222222222222222222"
+ALLOW_NSFW_IN_AGE_RESTRICTED=true
+INVITE_ALLOWED_CHANNEL_IDS="333333333333333333"
+DB_MESSAGE_RETENTION_DAYS=30
 ```
 
 When a blocked URL is detected:
@@ -236,6 +244,22 @@ When a blocked URL is detected:
 - User receives a Thai warning DM explaining the block
 - Mod-log channel receives an alert with the blocked URL
 - **Zero LLM API calls** are made
+
+---
+
+### Channel Ignore & Age-Restricted NSFW Bypass
+
+Channels listed in `IGNORED_CHANNEL_IDS` are completely skipped from moderation (useful for bot-command, music, or game channels). Threads whose parent channel is in the ignore list are also skipped.
+
+When `ALLOW_NSFW_IN_AGE_RESTRICTED=true` and a Discord channel is marked Age-Restricted (18+), NSFW image detection is bypassed for that channel. URL Guard and text moderation still apply normally.
+
+### Invite Allowed Channels
+
+Channels listed in `INVITE_ALLOWED_CHANNEL_IDS` allow Discord invite links (`discord.gg`, etc.) even when `BLOCK_DISCORD_INVITES=true`. Additionally, administrators and invites from the same server (checked via `guild.invites()`) are never blocked.
+
+### Auto DB Retention Cleanup
+
+A background task runs every 24 hours to delete chat messages older than `DB_MESSAGE_RETENTION_DAYS` from the SQLite `user_messages` table. Pardon examples (`moderation_feedback`) and offense records (`user_offenses`) are **never** deleted. `PRAGMA optimize` is run after cleanup to maintain SQLite performance. Set to `0` to disable.
 
 ---
 
@@ -328,6 +352,12 @@ Tests cover:
 - Local URL Guard: blocked domains, Discord invites, zero-LLM blocking
 - Delayed Link Previews: `on_message_edit` triggers NSFW re-moderation
 - Embed title/description extraction in `build_state_summary`
+- **Channel Ignore**: IGNORED_CHANNEL_IDS skips messages (incl. thread parent_id)
+- **Age-Restricted NSFW Bypass**: NSFW skipped in 18+ channels when enabled
+- **Invite Allowed Channels**: discord.gg allowed in designated channels
+- **DB Retention Cleanup**: deletes old messages, preserves Pardon feedback & offenses
+- **Think-tag parsing**: model responses with `<think>` blocks parsed correctly
+- **Empty content fallback**: empty/unparseable JSON falls to provider 2 (no silent POLITE 0.00)
 
 ---
 
