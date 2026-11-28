@@ -66,6 +66,17 @@ class JevModerationBot(commands.Bot):
         from media_utils import _init_media_temp_dir
         await _init_media_temp_dir()
         logger.info("Media temp directory initialized: .media_tmp/")
+
+        # Register Persistent DynamicItem components for Appeal System (RAM = 0 KB)
+        from views import (
+            AppealSubmitButton,
+            AppealApproveButton,
+            AppealRejectButton,
+        )
+        bot.add_dynamic_item(AppealSubmitButton)
+        bot.add_dynamic_item(AppealApproveButton)
+        bot.add_dynamic_item(AppealRejectButton)
+        logger.info("Appeal System DynamicItem components registered (RAM = 0 KB).")
         logger.info(
             "Channel config loaded: %d ignored channels, %d invite-allowed channels",
             len(_IGNORED_CHANNEL_SET),

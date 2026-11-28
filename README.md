@@ -24,6 +24,7 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | **Local Anti-Flood & Mention Guard** | Zero-API flood/duplicate/mass-mention detection with burst cooldown (delete-only on repeat spam) |
 | **Video Moderation (Phase 2)** | Disk-streaming video analysis — downloads in 64 KB chunks, sequential single-frame NSFW+OCR with Semaphore(1), zero large-file RAM usage |
 | **Sticker Moderation (Phase 2)** | Sticker image scanning via normal image pipeline, Lottie (.json) stickers safely skipped, sticker names injected into AI context |
+| **Offense Decay & Appeal (Phase 3)** | Automatic offense expiration after N days of good behavior; persistent DM appeal system with DynamicItem buttons (RAM = 0 KB) that works across bot restarts |
 
 ---
 
@@ -289,6 +290,9 @@ FLOOD_WINDOW_SECONDS=5
 FLOOD_MAX_DUPLICATES=4
 MAX_MENTIONS_PER_MESSAGE=6
 FLOOD_BURST_COOLDOWN_SECONDS=10
+OFFENSE_DECAY_DAYS=14
+APPEAL_ENABLED=true
+APPEAL_COOLDOWN_SECONDS=300
 ```
 
 ### Video Moderation (Phase 2) — Ultra-Low-RAM Disk-Streaming
@@ -345,6 +349,36 @@ Stickers attached to messages are processed as follows:
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `STICKER_MODERATION_ENABLED` | `true` | เปิด/ปิดการตรวจสอบสติกเกอร์ |
+
+### Offense Decay & Persistent DM Appeal (Phase 3)
+
+#### Offense Decay — ระบบลดแต้มความผิดสะสมอัตโนมัติ
+
+หากผู้ใช้ไม่ทำผิดซ้ำเกิน `OFFENSE_DECAY_DAYS` วัน แต้มความผิดสะสมทั้งหมดจะถูกรีเซ็ตกลับเป็น 0 อัตโนมัติ ทำให้ผู้ใช้ที่ทำตัวดีมานานเริ่มต้นที่การตักเตือนขั้นที่ 1 ใหม่ ไม่กระโดดไปโดน Timeout ทันที
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `OFFENSE_DECAY_DAYS` | `14` | รีเซ็ตแต้มความผิดถ้าไม่ทำผิดซ้ำเกิน N วัน (ตั้งเป็น 0 เพื่อปิด) |
+
+ระบบจะตรวจสอบก่อนบันทึกความผิดครั้งใหม่ และในรอบล้างข้อมูลรายวัน (`_db_cleanup_loop`) จะเปลี่ยนสถานะความผิดที่เก่ากว่า `OFFENSE_DECAY_DAYS` วันจาก `ACTIVE` เป็น `EXPIRED`
+
+#### Persistent DM Appeal System — ระบบยื่นอุทธรณ์ผ่าน DM (ใช้ RAM = 0 KB)
+
+เมื่อ `APPEAL_ENABLED = true` บอทจะแนบปุ่ม **"📝 ยื่นอุทธรณ์ (ขอแอดมินตรวจสอบ)"** ไปกับข้อความ DM แจ้งเตือนการลงโทษ ปุ่มนี้ใช้ `discord.ui.DynamicItem` (custom_id-based) ทำให้ใช้ RAM = 0 KB และกดทำงานได้แม้บอทถูกรีสตาร์ท
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `APPEAL_ENABLED` | `true` | เปิด/ปิดระบบยื่นอุทธรณ์ |
+| `APPEAL_COOLDOWN_SECONDS` | `300` | ระยะเวลารอระหว่างการยื่นอุทธรณ์ของผู้ใช้คนเดียวกัน (วินาที) |
+
+**ขั้นตอนการยื่นอุทธรณ์:**
+1. สมาชิกกดปุ่มยื่นอุทธรณ์ใน DM → แสดง Modal ให้กรอกเหตุผล (ไม่เกิน 300 ตัวอักษร)
+2. ส่งคำร้อง → สร้างเคสอุทธรณ์สถานะ `pending` และโพสต์ Embed ไปยังห้อง mod-log
+3. แอดมินกด **✅ อนุมัติ** หรือ **❌ ปฏิเสธ** ในห้อง mod-log (ตรวจสอบสิทธิ์แอดมินก่อนทุกครั้ง)
+4. หากอนุมัติ → ลดแต้มความผิด, ปลด timeout (ถ้ามี), บันทึกเป็น false flag, ส่ง DM แจ้งสมาชิก
+5. หากปฏิเสธ → เปลี่ยนสถานะเป็น `rejected`, ส่ง DM แจ้งผลให้สมาชิก
+
+ทุกปุ่มลงทะเบียนผ่าน `bot.add_dynamic_item()` ใน `setup_hook()` ทำกันทำงานข้ามการรีสตาร์ทบอทบน Pterodactyl
 
 ### Auto DB Retention Cleanup
 

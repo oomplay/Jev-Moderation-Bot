@@ -6,6 +6,7 @@ TypeSafe AI feedback memory for real-time in-context learning.
 
 from __future__ import annotations
 
+import datetime
 import logging
 import os
 from dataclasses import dataclass
@@ -125,6 +126,35 @@ class Database:
                 ON user_messages (message_id);
                 """
             )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS moderation_appeals (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id INTEGER UNIQUE NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    message_content TEXT NOT NULL,
+                    violation_reason TEXT NOT NULL,
+                    status TEXT DEFAULT 'pending',
+                    appeal_reason TEXT,
+                    reviewed_by INTEGER,
+                    reviewed_at TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            await db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_appeals_guild_user_status
+                ON moderation_appeals (guild_id, user_id, status);
+                """
+            )
+            await db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_appeals_case_id
+                ON moderation_appeals (case_id);
+                """
+            )
             await db.commit()
 
     async def get_guild_settings(self, guild_id: int) -> GuildSettings:
@@ -200,8 +230,43 @@ class Database:
             )
             await db.commit()
 
-    async def get_active_offense_count(self, guild_id: int, user_id: int) -> int:
-        """Get the number of currently ACTIVE infractions for a user."""
+    async def check_and_apply_decay(self, guild_id: int, user_id: int, decay_days: int) -> None:
+        """หากความผิดครั้งล่าสุดของผู้ใช้เก่ากว่า decay_days วัน ให้เปลี่ยนสถานะความผิด ACTIVE ทั้งหมดเป็น EXPIRED."""
+        if decay_days <= 0:
+            return
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                SELECT MAX(created_at) FROM user_offenses
+                WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE';
+                """,
+                (guild_id, user_id),
+            )
+            row = await cursor.fetchone()
+            if row and row[0]:
+                latest = datetime.datetime.fromisoformat(row[0])
+                now = datetime.datetime.now(datetime.timezone.utc)
+                # Make latest timezone-aware if it isn't
+                if latest.tzinfo is None:
+                    latest = latest.replace(tzinfo=datetime.timezone.utc)
+                age_days = (now - latest).days
+                if age_days >= decay_days:
+                    await db.execute(
+                        """
+                        UPDATE user_offenses SET status = 'EXPIRED'
+                        WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE';
+                        """,
+                        (guild_id, user_id),
+                    )
+                    await db.commit()
+
+    async def get_active_offense_count(self, guild_id: int, user_id: int, decay_days: int = 0) -> int:
+        """Get the number of currently ACTIVE infractions for a user.
+
+        Applies offense decay first if decay_days > 0.
+        """
+        if decay_days > 0:
+            await self.check_and_apply_decay(guild_id, user_id, decay_days)
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
                 """
@@ -224,8 +289,14 @@ class Database:
         confidence: float,
         noul: float,
         action_taken: str,
+        decay_days: int = 0,
     ) -> Tuple[int, int]:
-        """Record an offense and return (offense_id, new_active_offense_count)."""
+        """Record an offense and return (offense_id, new_active_offense_count).
+
+        Applies offense decay first if decay_days > 0.
+        """
+        if decay_days > 0:
+            await self.check_and_apply_decay(guild_id, user_id, decay_days)
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
                 """
@@ -261,6 +332,105 @@ class Database:
 
             await db.commit()
             return offense_id, total_active
+
+    # ---------------------------------------------------------------------------
+    # Appeal System
+    # ---------------------------------------------------------------------------
+
+    async def create_appeal(
+        self,
+        case_id: int,
+        guild_id: int,
+        user_id: int,
+        message_content: str,
+        violation_reason: str,
+    ) -> int:
+        """สร้างเคสอุทธรณ์ใหม่ คืนค่า appeal id."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                INSERT INTO moderation_appeals (
+                    case_id, guild_id, user_id, message_content,
+                    violation_reason, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, 'pending', CURRENT_TIMESTAMP);
+                """,
+                (case_id, guild_id, user_id, message_content, violation_reason),
+            )
+            appeal_id = cursor.lastrowid or 0
+            await db.commit()
+            return appeal_id
+
+    async def get_appeal(self, case_id: int) -> Optional[Dict[str, Any]]:
+        """ดึงข้อมูลเคสอุทธรณ์ตาม case_id."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT id, case_id, guild_id, user_id, message_content,
+                       violation_reason, status, appeal_reason, reviewed_by,
+                       reviewed_at, created_at
+                FROM moderation_appeals WHERE case_id = ?;
+                """,
+                (case_id,),
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def get_pending_appeal_by_user(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        """ดึงเคสอุทธรณ์ที่ยัง pending ของผู้ใช้ในเซิร์ฟเวอร์นี้ (ถ้ามี)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT id, case_id, guild_id, user_id, message_content,
+                       violation_reason, status, appeal_reason, reviewed_by,
+                       reviewed_at, created_at
+                FROM moderation_appeals
+                WHERE guild_id = ? AND user_id = ? AND status = 'pending'
+                ORDER BY created_at DESC LIMIT 1;
+                """,
+                (guild_id, user_id),
+            )
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+
+    async def update_appeal_status(
+        self,
+        case_id: int,
+        status: str,
+        appeal_reason: str = "",
+        reviewed_by: int = 0,
+    ) -> bool:
+        """อัปเดตสถานะเคสอุทธรณ์ (approved/rejected) พ้อมบันทึกผู้ตรวจสอบและเวลา."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                UPDATE moderation_appeals
+                SET status = ?, appeal_reason = ?, reviewed_by = ?, reviewed_at = CURRENT_TIMESTAMP
+                WHERE case_id = ?;
+                """,
+                (status, appeal_reason, reviewed_by, case_id),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def cleanup_expired_appeals(self, retention_days: int = 30) -> int:
+        """ลบเคสอุทธรณ์ที่จบแล้ว (approved/rejected) และเกิน retention_days วัน."""
+        if retention_days <= 0:
+            return 0
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                DELETE FROM moderation_appeals
+                WHERE status IN ('approved', 'rejected')
+                  AND reviewed_at IS NOT NULL
+                  AND reviewed_at < datetime('now', '-' || ? || ' days');
+                """,
+                (retention_days,),
+            )
+            deleted = cursor.rowcount or 0
+            await db.commit()
+            return deleted
 
     async def get_user_offenses(
         self, guild_id: int, user_id: int, limit: int = 10
@@ -326,6 +496,63 @@ class Database:
                     offense["confidence"],
                     offense["noul"],
                     notes or "Pardoned as false flag by administrator",
+                ),
+            )
+            await db.commit()
+            return True
+
+    async def pardon_offense_by_case(
+        self, case_id: int, moderator_id: int, notes: str = ""
+    ) -> bool:
+        """Pardons the latest ACTIVE offense for the appeal's user in the guild.
+
+        Used when an appeal is approved — marks the offense as PARDONED and
+        records it into moderation_feedback as FALSE_FLAG.
+        """
+        appeal = await self.get_appeal(case_id)
+        if not appeal:
+            return False
+
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT id, guild_id, user_id, message_content, state_summary,
+                       classification, confidence, noul, status
+                FROM user_offenses
+                WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE'
+                ORDER BY id DESC LIMIT 1;
+                """,
+                (appeal["guild_id"], appeal["user_id"]),
+            )
+            offense = await cursor.fetchone()
+            if not offense:
+                return False
+
+            await db.execute(
+                "UPDATE user_offenses SET status = 'PARDONED' WHERE id = ?;",
+                (offense["id"],),
+            )
+
+            await db.execute(
+                """
+                INSERT INTO moderation_feedback (
+                    guild_id, offense_id, user_id, moderator_id,
+                    message_content, state_summary, original_choice,
+                    original_confidence, original_noul, feedback_type, notes
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'FALSE_FLAG', ?);
+                """,
+                (
+                    appeal["guild_id"],
+                    offense["id"],
+                    appeal["user_id"],
+                    moderator_id,
+                    offense["message_content"],
+                    offense["state_summary"],
+                    offense["classification"],
+                    offense["confidence"],
+                    offense["noul"],
+                    notes or f"Appeal approved (Case #{case_id})",
                 ),
             )
             await db.commit()
@@ -538,12 +765,25 @@ class Database:
             )
             deleted = cursor.rowcount or 0
 
+            # ลบเคสอุทธรณ์ที่จบแล้วและเกิน retention_days วัน (ใน connection เดียวกัน)
+            if retention_days > 0:
+                cursor2 = await db.execute(
+                    """
+                    DELETE FROM moderation_appeals
+                    WHERE status IN ('approved', 'rejected')
+                      AND reviewed_at IS NOT NULL
+                      AND reviewed_at < datetime('now', '-' || ? || ' days');
+                    """,
+                    (retention_days,),
+                )
+                deleted += cursor2.rowcount or 0
+
             # รัน PRAGMA optimize เพื่อรักษาประสิทธิภาพของ SQLite
             await db.execute("PRAGMA optimize;")
             await db.commit()
 
         logger.info(
-            "DB retention cleanup: deleted %d message rows older than %d day(s)",
+            "DB retention cleanup: deleted %d rows older than %d day(s)",
             deleted,
             retention_days,
         )

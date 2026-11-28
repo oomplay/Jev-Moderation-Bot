@@ -127,6 +127,20 @@ MAX_MENTIONS_PER_MESSAGE: int = int(os.environ.get("MAX_MENTIONS_PER_MESSAGE", "
 # ระยะเวลาระลอกสแปมที่นับ add_offense เพียง 1 ครั้ง (วินาที) — กันใบเหลืองซ้อนทับ
 FLOOD_BURST_COOLDOWN_SECONDS: int = int(os.environ.get("FLOOD_BURST_COOLDOWN_SECONDS", "10"))
 
+# ---------------------------------------------------------------------------
+# Offense Decay — ระบบลดแต้มความผิดสะสมอัตโนมัติ
+# ---------------------------------------------------------------------------
+# จำนวนวันที่หากผู้ใช้ไม่ทำผิดซ้ำ ให้รีเซ็ตแต้มความผิดกลับเป็น 0 (ตั้งเป็น 0 เพื่อปิด)
+OFFENSE_DECAY_DAYS: int = int(os.environ.get("OFFENSE_DECAY_DAYS", "14"))
+
+# ---------------------------------------------------------------------------
+# Appeal System — ระบบยื่นอุทธรณ์โทษผ่าน DM
+# ---------------------------------------------------------------------------
+# เปิด/ปิดระบบยื่นอุทธรณ์ (default: true)
+APPEAL_ENABLED: bool = os.environ.get("APPEAL_ENABLED", "true").lower() == "true"
+# ระยะเวลารอระหว่างการยื่นอุทธรณ์ของผู้ใช้คนเดียวกัน (วินาที)
+APPEAL_COOLDOWN_SECONDS: int = int(os.environ.get("APPEAL_COOLDOWN_SECONDS", "300"))
+
 
 @dataclass
 class ProviderConfig:

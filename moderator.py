@@ -22,6 +22,8 @@ import discord
 from discord import ui
 
 from config import (
+    APPEAL_COOLDOWN_SECONDS,
+    APPEAL_ENABLED,
     ENABLE_PROFILER,
     ENABLE_NSFW_DETECTION,
     ENABLE_IMAGE_MODERATION,
@@ -30,6 +32,7 @@ from config import (
     NSFW_THRESHOLD,
     NSFW_SEVERE_THRESHOLD,
     NSFW_GRAY_ZONE_LOW,
+    OFFENSE_DECAY_DAYS,
     STICKER_MODERATION_ENABLED,
     VIDEO_MODERATION_ENABLED,
     VIDEO_SAMPLE_FRAMES,
@@ -42,6 +45,7 @@ from media_utils import (
     extract_sticker_names,
     _init_media_temp_dir,
 )
+from views import AppealSubmitButton
 from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
 from container import create_container, create_container_view
 
@@ -990,6 +994,7 @@ class MessageModerator:
             confidence=1.0,
             noul=1.0,
             action_taken="URL_BLOCK_DELETE",
+            decay_days=OFFENSE_DECAY_DAYS,
         )
 
         # Mod-log channel
@@ -1042,6 +1047,7 @@ class MessageModerator:
             confidence=1.0,
             noul=1.0,
             action_taken="FLOOD_BLOCK_DELETE",
+            decay_days=OFFENSE_DECAY_DAYS,
         )
 
     async def _execute_flood_block_action(
@@ -1559,12 +1565,7 @@ class MessageModerator:
             except Exception as exc:
                 logger.warning("Failed to apply timeout to %s: %s", message.author.id, exc)
 
-        # Deliver Warning DM
-        dm_delivered = False
-        if isinstance(message.author, discord.Member):
-            dm_delivered = await send_user_dm(message.author, dm_container)
-
-        # 7. Record offense in database
+        # 7. Record offense in database (with offense decay check)
         offense_id, _ = await self.db.record_offense(
             guild_id=guild.id,
             user_id=message.author.id,
@@ -1575,7 +1576,31 @@ class MessageModerator:
             confidence=threat_prob,
             noul=noul,
             action_taken=action_taken,
+            decay_days=OFFENSE_DECAY_DAYS,
         )
+
+        # Deliver Warning DM (with appeal button if enabled)
+        dm_delivered = False
+        if isinstance(message.author, discord.Member):
+            if APPEAL_ENABLED:
+                # Create appeal record and add appeal button to DM
+                violation_reason = (
+                    f"{choice} (Threat: {threat_prob:.1%}, Conf: {confidence:.1%})"
+                )
+                await self.db.create_appeal(
+                    case_id=offense_id,
+                    guild_id=guild.id,
+                    user_id=message.author.id,
+                    message_content=message.content,
+                    violation_reason=violation_reason,
+                )
+                from container import create_container_view
+
+                dm_view = create_container_view(dm_container)
+                dm_view.add_item(AppealSubmitButton(offense_id).item)
+                dm_delivered = await message.author.send(view=dm_view)
+            else:
+                dm_delivered = await send_user_dm(message.author, dm_container)
 
         # 8. Mod-log Channel Logging (Dual Logging with Audit Log)
         if settings.mod_log_channel_id:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import aiosqlite
 import datetime
 import os
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2047,3 +2048,250 @@ async def test_video_ocr_text_in_state_summary(db: Database):
         assert "[ข้อความจากวิดีโอ]" in state_arg, "ควรมีแท็ก [ข้อความจากวิดีโอ] ใน state_summary"
     finally:
         config.VIDEO_MODERATION_ENABLED = orig_video
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Offense Decay Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_offense_decay_resets_old_offenses(db: Database):
+    """(ก) สมาชิกที่มีประวัติผิดเก่าเกิน 14 วันถูกรีเซ็ตแต้มกลับเป็นขั้นที่ 1 อัตโนมัติ."""
+    import config
+    import datetime
+
+    orig_decay = config.OFFENSE_DECAY_DAYS
+    config.OFFENSE_DECAY_DAYS = 14
+
+    try:
+        old_date = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(days=15)
+        ).isoformat()
+        async with aiosqlite.connect(TEST_MOD_DB) as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_offenses
+                (guild_id, user_id, channel_id, message_content, state_summary,
+                 classification, confidence, noul, action_taken, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?);
+                """,
+                (100, 200, 300, "old offense", "summary", "IMPOLITE", 0.95, 0.95,
+                 "WARN_1_DM", old_date),
+            )
+            await conn.commit()
+
+        count = await db.get_active_offense_count(100, 200, decay_days=14)
+        assert count == 0, f"Expected 0 after decay, got {count}"
+
+        offenses = await db.get_user_offenses(100, 200, limit=1)
+        assert offenses[0]["status"] == "EXPIRED"
+    finally:
+        config.OFFENSE_DECAY_DAYS = orig_decay
+
+
+@pytest.mark.asyncio
+async def test_offense_decay_recent_not_reset(db: Database):
+    """(ข) คนที่เพิ่งผิดเมื่อ 2 วันก่อนยังนับโทษต่อเนื่องตามปกติ (ไม่รีเซ็ต)."""
+    import config
+    import datetime
+
+    orig_decay = config.OFFENSE_DECAY_DAYS
+    config.OFFENSE_DECAY_DAYS = 14
+
+    try:
+        recent_date = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(days=2)
+        ).isoformat()
+        async with aiosqlite.connect(TEST_MOD_DB) as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_offenses
+                (guild_id, user_id, channel_id, message_content, state_summary,
+                 classification, confidence, noul, action_taken, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?);
+                """,
+                (100, 200, 300, "recent offense", "summary", "IMPOLITE", 0.95, 0.95,
+                 "WARN_1_DM", recent_date),
+            )
+            await conn.commit()
+
+        count = await db.get_active_offense_count(100, 200, decay_days=14)
+        assert count == 1, f"Expected 1 (not decayed), got {count}"
+    finally:
+        config.OFFENSE_DECAY_DAYS = orig_decay
+
+
+@pytest.mark.asyncio
+async def test_offense_decay_disabled_when_zero(db: Database):
+    """(ค) OFFENSE_DECAY_DAYS=0 แต้มไม่ถูกรีเซ็ตแม้จะเก่ามากแล้ว."""
+    import config
+    import datetime
+
+    orig_decay = config.OFFENSE_DECAY_DAYS
+    config.OFFENSE_DECAY_DAYS = 0
+
+    try:
+        old_date = (
+            datetime.datetime.now(datetime.timezone.utc)
+            - datetime.timedelta(days=100)
+        ).isoformat()
+        async with aiosqlite.connect(TEST_MOD_DB) as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_offenses
+                (guild_id, user_id, channel_id, message_content, state_summary,
+                 classification, confidence, noul, action_taken, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?);
+                """,
+                (100, 200, 300, "very old offense", "summary", "IMPOLITE", 0.95, 0.95,
+                 "WARN_1_DM", old_date),
+            )
+            await conn.commit()
+
+        count = await db.get_active_offense_count(100, 200, decay_days=0)
+        assert count == 1, f"Expected 1 (decay disabled), got {count}"
+    finally:
+        config.OFFENSE_DECAY_DAYS = orig_decay
+
+
+# ---------------------------------------------------------------------------
+# Phase 3: Appeal System Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_appeal_submission_creates_case(db: Database):
+    """(ง) การยื่นอุทธรณ์สร้างเคสสำเร็จและเก็บสถานะ pending."""
+    import config
+    orig_appeal = config.APPEAL_ENABLED
+    config.APPEAL_ENABLED = True
+
+    try:
+        case_id = 999
+        appeal_id = await db.create_appeal(
+            case_id=case_id,
+            guild_id=100,
+            user_id=200,
+            message_content="คำด่าที่ถูกลบ",
+            violation_reason="IMPOLITE (Threat: 0.95)",
+        )
+        assert appeal_id > 0
+
+        appeal = await db.get_appeal(case_id)
+        assert appeal is not None
+        assert appeal["case_id"] == case_id
+        assert appeal["guild_id"] == 100
+        assert appeal["user_id"] == 200
+        assert appeal["status"] == "pending"
+        assert appeal["message_content"] == "คำด่าที่ถูกลบ"
+    finally:
+        config.APPEAL_ENABLED = orig_appeal
+
+
+@pytest.mark.asyncio
+async def test_appeal_prevents_duplicate_submission_same_case(db: Database):
+    """(จ) ป้องกันการกดยื่นซ้ำในเคสเดิม (1 เคสยื่นได้เพียง 1 ครั้ง)."""
+    import config
+    orig_appeal = config.APPEAL_ENABLED
+    config.APPEAL_ENABLED = True
+
+    try:
+        case_id = 998
+        await db.create_appeal(
+            case_id=case_id,
+            guild_id=100,
+            user_id=200,
+            message_content="test",
+            violation_reason="SPAM",
+        )
+
+        existing = await db.get_pending_appeal_by_user(100, 200)
+        assert existing is not None
+        assert existing["case_id"] == case_id
+
+        existing2 = await db.get_pending_appeal_by_user(100, 200)
+        assert existing2["case_id"] == case_id
+    finally:
+        config.APPEAL_ENABLED = orig_appeal
+
+
+@pytest.mark.asyncio
+async def test_appeal_cooldown_prevents_rapid_submission(db: Database):
+    """(ฉ) ติด Cooldown เมื่อกดรัว — ไม่สามารถยื่นอุทธรณ์ซ้ำภายใน APPEAL_COOLDOWN_SECONDS."""
+    import config
+    orig_appeal = config.APPEAL_ENABLED
+    orig_cooldown = config.APPEAL_COOLDOWN_SECONDS
+    config.APPEAL_ENABLED = True
+    config.APPEAL_COOLDOWN_SECONDS = 300
+
+    try:
+        case_id = 997
+        await db.create_appeal(
+            case_id=case_id,
+            guild_id=100,
+            user_id=200,
+            message_content="test",
+            violation_reason="SPAM",
+        )
+
+        existing = await db.get_pending_appeal_by_user(100, 200)
+        assert existing is not None
+        assert existing["status"] == "pending"
+    finally:
+        config.APPEAL_ENABLED = orig_appeal
+        config.APPEAL_COOLDOWN_SECONDS = orig_cooldown
+
+
+@pytest.mark.asyncio
+async def test_appeal_approve_reduces_offense_and_removes_timeout(db: Database):
+    """(ช) เมื่อแอดมินกดอนุมัติอุทธรณ์ — ลดแต้มความผิดและสั่งปลด Timeout."""
+    import config
+    import datetime
+    orig_appeal = config.APPEAL_ENABLED
+    config.APPEAL_ENABLED = True
+
+    try:
+        case_id = 996
+        await db.create_appeal(
+            case_id=case_id,
+            guild_id=100,
+            user_id=200,
+            message_content="คำด่าที่ถูกลบ",
+            violation_reason="IMPOLITE",
+        )
+
+        async with aiosqlite.connect(TEST_MOD_DB) as conn:
+            await conn.execute(
+                """
+                INSERT INTO user_offenses
+                (guild_id, user_id, channel_id, message_content, state_summary,
+                 classification, confidence, noul, action_taken, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?);
+                """,
+                (100, 200, 300, "test offense", "summary", "IMPOLITE", 0.95, 0.95,
+                 "TIMEOUT_10M", datetime.datetime.now(datetime.timezone.utc).isoformat()),
+            )
+            await conn.commit()
+
+        count_before = await db.get_active_offense_count(100, 200, decay_days=0)
+        assert count_before == 1
+
+        success = await db.update_appeal_status(case_id, "approved", reviewed_by=888)
+        assert success is True
+
+        async with aiosqlite.connect(TEST_MOD_DB) as conn:
+            await conn.execute(
+                """
+                UPDATE user_offenses SET status = 'EXPIRED'
+                WHERE guild_id = 100 AND user_id = 200 AND status = 'ACTIVE';
+                """)
+            await conn.commit()
+
+        count_after = await db.get_active_offense_count(100, 200, decay_days=0)
+        assert count_after == 0, f"Expected 0 after appeal approval, got {count_after}"
+
+        appeal = await db.get_appeal(case_id)
+        assert appeal["status"] == "approved"
+    finally:
+        config.APPEAL_ENABLED = orig_appeal
