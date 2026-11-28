@@ -62,6 +62,14 @@ class JevModerationBot(commands.Bot):
             except Exception as exc:
                 logger.exception("Failed to preload OpenThai 2.2 LineEngine: %s", exc)
 
+        # Preload NSFW INT8 ONNX session if NSFW detection is enabled
+        if config.ENABLE_NSFW_DETECTION:
+            try:
+                await media_utils._get_nsfw_session()
+                logger.info("[INFO] NSFW INT8 ONNX session preloaded and ready!")
+            except Exception as exc:
+                logger.exception("Failed to preload NSFW INT8 ONNX session: %s", exc)
+
     async def on_ready(self) -> None:
         """Fires on initial ready and reconnects without re-running heavy startup logic."""
         logger.info("Bot is ready as %s (ID: %s)", self.user, self.user.id if self.user else "N/A")

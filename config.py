@@ -54,9 +54,16 @@ CUSTOM_API_VISION_TIMEOUT: float = float(os.environ.get("CUSTOM_API_VISION_TIMEO
 # OCR production hardening settings
 OCR_MAX_DIMENSION: int = int(os.environ.get("OCR_MAX_DIMENSION", "1280"))
 OCR_MAX_CONCURRENCY: int = int(os.environ.get("OCR_MAX_CONCURRENCY", "2"))
+OCR_WORKERS: int = int(os.environ.get("OCR_WORKERS", "1"))  # LineEngine workers (spawn processes) — 1 to save ~90 MB RAM
 OCR_QUEUE_TIMEOUT: float = float(os.environ.get("OCR_QUEUE_TIMEOUT", "5.0"))
 OCR_USER_RATE_LIMIT: int = int(os.environ.get("OCR_USER_RATE_LIMIT", "3"))
 OCR_USER_RATE_WINDOW: float = float(os.environ.get("OCR_USER_RATE_WINDOW", "30.0"))
+
+# NSFW / Suggestive Image Detection (Lightweight INT8 ONNX on CPU)
+ENABLE_NSFW_DETECTION: bool = os.environ.get("ENABLE_NSFW_DETECTION", "true").lower() == "true"
+NSFW_THRESHOLD: float = float(os.environ.get("NSFW_THRESHOLD", "0.60"))
+NSFW_SEVERE_THRESHOLD: float = float(os.environ.get("NSFW_SEVERE_THRESHOLD", "0.85"))
+NSFW_GRAY_ZONE_LOW: float = float(os.environ.get("NSFW_GRAY_ZONE_LOW", "0.35"))
 
 DATABASE_PATH: str = os.environ.get("DATABASE_PATH", "bot_data.db")
 COMMAND_PREFIX: str = os.environ.get("COMMAND_PREFIX", "!")

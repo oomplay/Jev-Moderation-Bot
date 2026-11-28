@@ -1,8 +1,9 @@
-"""Media utilities for image/GIF/sticker processing with Local OCR.
+"""Media utilities for image/GIF/sticker processing with Local OCR + NSFW Detection.
 
-Provides async downloading of media from Discord messages, OpenThai 2.1 OCR-based
+Provides async downloading of media from Discord messages, OpenThai 2.2 OCR-based
 text extraction (Thai) running in a thread pool to avoid blocking
-the Discord event loop, and returns OCR text strings for the Text Moderation API.
+the Discord event loop, and returns OCR text strings + NSFW safety scores
+for the Text Moderation API.
 """
 
 from __future__ import annotations
@@ -18,14 +19,21 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 import httpx
+import numpy as np
+import onnxruntime as ort
 from PIL import Image
 
 from config import (
+    ENABLE_NSFW_DETECTION,
+    NSFW_GRAY_ZONE_LOW,
+    NSFW_SEVERE_THRESHOLD,
+    NSFW_THRESHOLD,
     OCR_MAX_CONCURRENCY,
     OCR_MAX_DIMENSION,
     OCR_QUEUE_TIMEOUT,
     OCR_USER_RATE_LIMIT,
     OCR_USER_RATE_WINDOW,
+    OCR_WORKERS,
 )
 
 logger = logging.getLogger("media_utils")
@@ -44,6 +52,28 @@ _ocr_engine_lock = asyncio.Lock()
 # Use absolute path based on this file's location so CWD changes never break it.
 OCR_MODEL_DIR = Path(__file__).resolve().parent / ".models" / "openthai_ocr_text"
 OCR_REPO_ID = "iapp/OpenThai2.2-OCR-Text-20261127"
+
+# ---------------------------------------------------------------------------
+# NSFW / Suggestive Image Detection — Lightweight INT8 ONNX on CPU
+# ---------------------------------------------------------------------------
+NSFW_MODEL_DIR = Path(__file__).resolve().parent / ".models" / "nsfw_detector"
+NSFW_REPO_ID = "OwenElliott/image-safety-classifier-s"
+NSFW_MODEL_FILENAME = "image-safety-classifier-s.onnx"
+NSFW_INT8_FILENAME = "image-safety-classifier-s_int8.onnx"
+NSFW_LABELS = ["SFW", "NSFW", "NSFL"]  # order matches model output classes
+
+_nsfw_session = None
+_nsfw_session_lock = asyncio.Lock()
+
+
+def _make_onnx_session_options() -> ort.SessionOptions:
+    """สร้าง ONNX Runtime SessionOptions แบบประหยัด RAM สูงสุดสำหรับ CPU."""
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 1
+    so.inter_op_num_threads = 1
+    so.enable_cpu_mem_arena = False
+    so.enable_mem_pattern = False
+    return so
 
 
 def _ensure_ocr_deps() -> bool:
@@ -67,6 +97,30 @@ def _ensure_ocr_deps() -> bool:
     if missing:
         logger.error(
             "Missing OCR dependency package(s): %s. "
+            "Please install requirements first (.venv/bin/python -m pip install -r requirements.txt) "
+            "and run the bot with: .venv/bin/python main.py",
+            ", ".join(missing),
+        )
+        return False
+    return True
+
+
+def _ensure_nsfw_deps() -> bool:
+    """ตรวจสอบว่าแพ็กเกจที่จำเป็นสำหรับ NSFW ONNX Detection ติดตั้งครบหรือไม่."""
+    missing: List[str] = []
+    for module_name, package_name in [
+        ("onnxruntime", "onnxruntime"),
+        ("numpy", "numpy"),
+        ("huggingface_hub", "huggingface_hub"),
+    ]:
+        try:
+            __import__(module_name)
+        except ImportError:
+            missing.append(package_name)
+
+    if missing:
+        logger.error(
+            "Missing NSFW dependency package(s): %s. "
             "Please install requirements first (.venv/bin/python -m pip install -r requirements.txt) "
             "and run the bot with: .venv/bin/python main.py",
             ", ".join(missing),
@@ -105,6 +159,34 @@ async def _ocr_cache_put(key: str, value: str) -> None:
         _ocr_cache[key] = value
         if len(_ocr_cache) > OCR_CACHE_MAX_ENTRIES:
             _ocr_cache.popitem(last=False)  # LRU eviction
+
+
+# ---------------------------------------------------------------------------
+# NSFW SHA-256 LRU Cache (max 256 entries) — คืนค่าจากแคชทันทีเมื่อภาพซ้ำ
+# โดยไม่ต้องรัน ONNX inference ซ้ำ
+# ---------------------------------------------------------------------------
+_nsfw_cache: "OrderedDict[str, float]" = OrderedDict()
+_nsfw_cache_lock = asyncio.Lock()
+NSFW_CACHE_MAX_ENTRIES = 256
+
+
+async def _nsfw_cache_get(key: str) -> Optional[float]:
+    async with _nsfw_cache_lock:
+        if key in _nsfw_cache:
+            _nsfw_cache.move_to_end(key)
+            return _nsfw_cache[key]
+        return None
+
+
+async def _nsfw_cache_put(key: str, value: float) -> None:
+    async with _nsfw_cache_lock:
+        if key in _nsfw_cache:
+            _nsfw_cache.move_to_end(key)
+            _nsfw_cache[key] = value
+            return
+        _nsfw_cache[key] = value
+        if len(_nsfw_cache) > NSFW_CACHE_MAX_ENTRIES:
+            _nsfw_cache.popitem(last=False)  # LRU eviction
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +320,7 @@ async def _get_ocr_engine():
         def _load_engine() -> object:
             from runtime.line_engine import LineEngine
 
-            return LineEngine(model_dir_str, workers=2, threads=1)
+            return LineEngine(model_dir_str, workers=OCR_WORKERS, threads=1)
 
         try:
             engine = await asyncio.to_thread(_load_engine)
@@ -252,9 +334,96 @@ async def _get_ocr_engine():
         return _ocr_engine
 
 
-async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
-    """OCR ภายใน: ย่อภาพถ้าจำเป็นแล้วรัน LineEngine.transcribe โดยตรงใต้ async pipeline.
+async def _get_nsfw_session():
+    """Lazy-initialize and return a singleton ONNX Runtime InferenceSession for NSFW detection.
 
+    Downloads only the required ONNX file from Hugging Face (not the whole repo),
+    quantizes to INT8 on first run and caches model_int8.onnx locally,
+    creates an InferenceSession with memory-saving SessionOptions.
+    """
+    global _nsfw_session
+    if _nsfw_session is not None:
+        return _nsfw_session
+
+    async with _nsfw_session_lock:
+        if _nsfw_session is not None:
+            return _nsfw_session
+
+        # Verify required NSFW dependency packages are installed before downloading model
+        if not _ensure_nsfw_deps():
+            raise ImportError(
+                "Required NSFW dependency packages are missing; see error log above."
+            )
+
+        NSFW_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+
+        model_path = NSFW_MODEL_DIR / NSFW_MODEL_FILENAME
+        int8_path = NSFW_MODEL_DIR / NSFW_INT8_FILENAME
+
+        # Download only the single ONNX file we need (not snapshot_download of whole repo)
+        if not model_path.exists():
+            logger.info(
+                "Downloading NSFW ONNX model (%s/%s) — this may take a few seconds on first use.",
+                NSFW_REPO_ID,
+                NSFW_MODEL_FILENAME,
+            )
+            try:
+                downloaded = await asyncio.to_thread(
+                    lambda: __import__("huggingface_hub").hf_hub_download(
+                        repo_id=NSFW_REPO_ID,
+                        filename=f"onnx/{NSFW_MODEL_FILENAME}",
+                        local_dir=str(NSFW_MODEL_DIR),
+                        local_dir_use_symlinks=False,
+                    )
+                )
+                import shutil
+
+                src = Path(downloaded)
+                if src != model_path:
+                    shutil.move(str(src), str(model_path))
+            except Exception as e:
+                logger.exception("Failed to download NSFW model %s/%s: %s", NSFW_REPO_ID, NSFW_MODEL_FILENAME, e)
+                raise
+
+        # Quantize to INT8 on first run if int8 file does not exist
+        if not int8_path.exists():
+            logger.info(
+                "Quantizing NSFW model to INT8 (first run only) — saved to %s",
+                int8_path,
+            )
+            try:
+                await asyncio.to_thread(
+                    lambda: __import__("onnxruntime.quantization").quantize_dynamic(
+                        model_input=str(model_path),
+                        model_output=str(int8_path),
+                        op_types_to_quantize=["MatMul", "Add", "Gemm", "Conv", "Relu"],
+                    )
+                )
+            except Exception as e:
+                # If quantization fails (unsupported node), fall back to FP32 model
+                logger.warning(
+                    "INT8 quantization failed (%s) — falling back to FP32 model %s", e, model_path
+                )
+                int8_path = model_path
+
+        # Create ONNX Runtime InferenceSession with memory-saving options
+        try:
+            session = await asyncio.to_thread(
+                lambda: ort.InferenceSession(str(int8_path), sess_options=_make_onnx_session_options(), providers=["CPUExecutionProvider"])
+            )
+        except Exception as e:
+            logger.exception("Failed to create ONNX InferenceSession for NSFW model: %s", e)
+            raise
+
+        _nsfw_session = session
+        logger.info("NSFW INT8 ONNX session loaded successfully from %s", int8_path)
+        return _nsfw_session
+
+
+async def _ocr_image_bytes_internal(image_bytes: bytes) -> Tuple[str, float]:
+    """OCR ภายใน + NSFW predict: ย่อภาพแล้วรัน LineEngine.transcribe + ONNX NSFW predict.
+
+    คืนค่า (ocr_text, unsafe_score) โดย unsafe_score = P(NSFW) + P(NSFL)
     ไม่สร้าง nested event loop ซ้อน: ย่อภาพ + แปลงเป็น PNG bytes ผ่าน asyncio.to_thread
     (blocking I/O เท่านั้น) แล้วค่อย await engine.transcribe(png_bytes) โดยตรงใน event loop
     เดียวกับที่เรียกมา (เช่น discord.py event loop หรือ asyncio.run ของเทสต์)
@@ -265,9 +434,9 @@ async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
     engine = await _get_ocr_engine()
     if engine is None:
         logger.warning("OpenThai 2.2 LineEngine not loaded; cannot OCR.")
-        return ""
+        return "", 0.0
 
-    # ย่อภาพ + แปลงเป็น PNG bytes ใน worker thread (blocking I/O เท่านั้น, ไม่มี event loop)
+    # เตรียมภาพสำหรับ OCR (ย่อ + PNG bytes) ใน worker thread (blocking I/O เท่านั้น, ไม่มี event loop)
     def _prepare_png_bytes() -> Optional[bytes]:
         try:
             img = _load_image_from_bytes(image_bytes)
@@ -283,14 +452,14 @@ async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
 
     png_bytes = await asyncio.to_thread(_prepare_png_bytes)
     if png_bytes is None:
-        return ""
+        return "", 0.0
 
-    # เรียก engine.transcribe โดยตรงใน async context เดียวกัน (LineEngine มี worker pool ภายในตัวแล้ว)
+    # เรียก LineEngine.transcribe สำหรับ OCR (โดยตรงใน async context เดียวกัน)
     try:
         result = await engine.transcribe(png_bytes)
     except Exception as exc:
         logger.exception("OpenThai 2.2 LineEngine.transcribe failed: %s", exc)
-        return ""
+        return "", 0.0
 
     # result is expected to be a dict with key "text"
     if isinstance(result, dict):
@@ -300,40 +469,90 @@ async def _ocr_image_bytes_internal(image_bytes: bytes) -> str:
     else:
         text = str(result)
 
-    if text and text.strip():
-        combined = text.strip()
-        logger.info("Local OCR result: %s", combined)
-        return combined
-    return ""
+    ocr_text = text.strip() if text and text.strip() else ""
+
+    # รัน NSFW detection ONNX (ถ้าฟีเจอร์เปิดอยู่)
+    unsafe_score = 0.0
+    if ENABLE_NSFW_DETECTION:
+        try:
+            unsafe_score = await _nsfw_predict(png_bytes)
+        except Exception as exc:
+            logger.exception("NSFW prediction failed: %s", exc)
+            unsafe_score = 0.0
+
+    if ocr_text:
+        logger.info("Local OCR result: %s", ocr_text)
+    if unsafe_score > 0:
+        logger.info("NSFW unsafe_score: %.4f", unsafe_score)
+
+    return ocr_text, unsafe_score
 
 
-async def ocr_image_bytes(image_bytes: bytes, user_id: Optional[int] = None) -> str:
-    """Extract text from image bytes using OpenThai 2.2 LineEngine (non-blocking via asyncio.to_thread).
+async def _nsfw_predict(png_bytes: bytes) -> float:
+    """รัน ONNX NSFW inference บน PNG bytes คืนค่า unsafe_score = P(NSFW) + P(NSFL)."""
+    # Cache lookup first
+    cache_key = _compute_sha256(png_bytes)
+    cached = await _nsfw_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    session = await _get_nsfw_session()
+    if session is None:
+        return 0.0
+
+    def _run_inference() -> float:
+        try:
+            img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+            img = img.resize((224, 224), Image.Resampling.LANCZOS)
+            arr = np.array(img, dtype=np.float32) / 255.0
+            arr = arr.transpose(2, 0, 1)[None, ...]  # NCHW
+            input_name = session.get_inputs()[0].name
+            outputs = session.run(None, {input_name: arr})
+            logits = outputs[0].flatten()  # outputs[0] shape [1, num_classes] -> flatten to [num_classes]
+            # softmax
+            exp_logits = np.exp(logits - np.max(logits))
+            probs = exp_logits / np.sum(exp_logits)
+            # unsafe = NSFW + NSFL (index 1 and 2)
+            unsafe = float(probs[1] + probs[2]) if len(probs) >= 3 else float(probs[1])
+            return unsafe
+        except Exception as exc:
+            logger.exception("NSFW ONNX inference failed: %s", exc)
+            return 0.0
+
+    unsafe = await asyncio.to_thread(_run_inference)
+    # Store in cache (outside worker thread, has event loop)
+    await _nsfw_cache_put(cache_key, unsafe)
+    return unsafe
+
+
+async def ocr_image_bytes(image_bytes: bytes, user_id: Optional[int] = None) -> Tuple[str, float]:
+    """Extract text + NSFW score from image bytes using OpenThai 2.2 LineEngine (non-blocking via asyncio.to_thread).
 
     Pipeline (production hardening):
       1. SHA-256 cache lookup → คืนค่าจากแคชทันทีถ้าภาพซ้ำ (ไม่เช็ค rate limit, ไม่ใช้ semaphore)
       2. Per-user sliding window rate limit → ข้ามถ้าเกินโควตา
       3. Global concurrency semaphore with queue timeout → ข้ามถ้ารอคิวเกินเวลา
       4. Downscale ภาพถ้าจำเป็น (4K → 1280px max)
-      5. รัน LineEngine (OpenThai 2.2)
-      6. เก็บผลลัพธ์ในแคช
-      7. คืนข้อความ OCR ที่รวมแล้ว
+      5. รัน LineEngine (OpenThai 2.2) + NSFW ONNX predict
+      6. เก็บผลลัพธ์ในแคช (ocr_text และ unsafe_score แยกกัน)
+      7. คืน (ocr_text, unsafe_score)
 
-    Returns ข้อความ OCR รวมกัน, หรือสตริงว่างถ้าไม่เจอข้อความ / ถูกข้าม
+    Returns (ocr_text, unsafe_score) or ("", 0.0) ถ้าไม่เจอข้อความ / ถูกข้าม
     """
-    # Step 1: Cache lookup
+    # Step 1: Cache lookup (on both OCR text and NSFW score)
     cache_key = _compute_sha256(image_bytes)
-    cached = await _ocr_cache_get(cache_key)
-    if cached is not None:
+    cached_ocr = await _ocr_cache_get(cache_key)
+    cached_nsfw = await _nsfw_cache_get(cache_key)
+    if cached_ocr is not None and cached_nsfw is not None:
         logger.info(
-            "OCR cache hit (sha256=%s), returning cached result", cache_key[:16]
+            "OCR+NSFW cache hit (sha256=%s), returning cached result", cache_key[:16]
         )
-        return cached
+        return cached_ocr, cached_nsfw
 
     # Step 2: Per-user rate limit check
     if user_id is not None:
         if not await _check_user_rate_limit(user_id):
-            return ""
+            return "", 0.0
 
     # Step 3: Global concurrency semaphore with queue timeout
     try:
@@ -344,16 +563,17 @@ async def ocr_image_bytes(image_bytes: bytes, user_id: Optional[int] = None) -> 
         logger.warning(
             "OCR semaphore queue timeout (%.fs) — skipping OCR", OCR_QUEUE_TIMEOUT
         )
-        return ""
+        return "", 0.0
 
     try:
-        # Step 4-5: Downscale + LineEngine
-        result = await _ocr_image_bytes_internal(image_bytes)
+        # Step 4-5: Downscale + LineEngine + NSFW predict
+        ocr_text, unsafe_score = await _ocr_image_bytes_internal(image_bytes)
 
-        # Step 6: Store in cache
-        await _ocr_cache_put(cache_key, result)
+        # Step 6: Store in cache (both OCR text and NSFW score)
+        await _ocr_cache_put(cache_key, ocr_text)
+        await _nsfw_cache_put(cache_key, unsafe_score)
 
-        return result
+        return ocr_text, unsafe_score
     finally:
         _ocr_semaphore.release()
 
@@ -442,28 +662,30 @@ async def ocr_media_bytes(
     filename: Optional[str] = None,
     user_id: Optional[int] = None,
     max_size: int = 8_388_608,
-) -> str:
-    """Run OCR on image bytes (static image or animated GIF).
+) -> Tuple[str, float]:
+    """Run OCR + NSFW on image bytes (static image or animated GIF).
 
     For GIFs, extracts 3 key frames and OCRs each, combining all detected text.
+    NSFW unsafe_score คือค่าสูงสุดจากทุกเฟรม.
     Cache / rate-limit / semaphore ถูกจัดการครั้งเดียวต่อ media item (ไม่ใช่ต่อเฟรม).
 
-    Returns combined OCR text string or empty string.
+    Returns (ocr_text, unsafe_score) or ("", 0.0).
     """
     if len(image_bytes) > max_size:
         logger.warning("Image exceeds size limit (%d bytes)", len(image_bytes))
-        return ""
+        return "", 0.0
 
     # Step 1: Cache lookup on original bytes (คืนทันทีถ้าภาพซ้ำ)
     cache_key = _compute_sha256(image_bytes)
-    cached = await _ocr_cache_get(cache_key)
-    if cached is not None:
-        return cached
+    cached_ocr = await _ocr_cache_get(cache_key)
+    cached_nsfw = await _nsfw_cache_get(cache_key)
+    if cached_ocr is not None and cached_nsfw is not None:
+        return cached_ocr, cached_nsfw
 
     # Step 2: Per-user rate limit (ครั้งเดียวต่อ media item)
     if user_id is not None:
         if not await _check_user_rate_limit(user_id):
-            return ""
+            return "", 0.0
 
     # Step 3: Global concurrency semaphore with queue timeout (ครั้งเดียวต่อ media item)
     try:
@@ -474,7 +696,7 @@ async def ocr_media_bytes(
         logger.warning(
             "OCR semaphore queue timeout (%.fs) — skipping OCR", OCR_QUEUE_TIMEOUT
         )
-        return ""
+        return "", 0.0
 
     try:
         is_gif = image_bytes[:6] in (b"GIF87a", b"GIF89a") or (
@@ -485,32 +707,36 @@ async def ocr_media_bytes(
             frames = _extract_frames_from_gif(image_bytes)
             if not frames:
                 await _ocr_cache_put(cache_key, "")
-                return ""
+                await _nsfw_cache_put(cache_key, 0.0)
+                return "", 0.0
             all_texts: List[str] = []
+            max_unsafe = 0.0
             for frame in frames:
                 buf = io.BytesIO()
                 frame.save(buf, format="PNG")
                 buf.seek(0)
                 frame_bytes = buf.read()
-                text = await _ocr_image_bytes_internal(frame_bytes)
+                text, unsafe = await _ocr_image_bytes_internal(frame_bytes)
                 if text:
                     all_texts.append(text)
+                max_unsafe = max(max_unsafe, unsafe)
             combined = " ".join(all_texts)
         else:
-            combined = await _ocr_image_bytes_internal(image_bytes)
+            combined, max_unsafe = await _ocr_image_bytes_internal(image_bytes)
 
         await _ocr_cache_put(cache_key, combined)
+        await _nsfw_cache_put(cache_key, max_unsafe)
         if combined:
             logger.info("Local OCR result (GIF): %s", combined)
-        return combined
+        if max_unsafe > 0:
+            logger.info("NSFW unsafe_score (GIF): %.4f", max_unsafe)
+        return combined, max_unsafe
     finally:
         _ocr_semaphore.release()
-
-
-# Module-level docstring note about OCR engine
 __all__ = [
     "OCR_MAX_CONCURRENCY",
     "OCR_MAX_DIMENSION",
+    "OCR_WORKERS",
     "OCR_QUEUE_TIMEOUT",
     "OCR_USER_RATE_LIMIT",
     "OCR_USER_RATE_WINDOW",
@@ -525,38 +751,50 @@ __all__ = [
     "_downscale_image_if_needed",
     "_load_image_from_bytes",
     "_extract_frames_from_gif",
-    "_ocr_image_sync",
     "_ocr_image_bytes_internal",
     "ocr_image_bytes",
     "ocr_media_bytes",
     "extract_media_from_message",
     "download_image_bytes",
+    # NSFW
+    "NSFW_MODEL_DIR",
+    "NSFW_REPO_ID",
+    "NSFW_MODEL_FILENAME",
+    "NSFW_INT8_FILENAME",
+    "NSFW_LABELS",
+    "_nsfw_session",
+    "_nsfw_cache",
+    "_nsfw_cache_get",
+    "_nsfw_cache_put",
+    "_make_onnx_session_options",
+    "_ensure_nsfw_deps",
+    "_get_nsfw_session",
+    "_nsfw_predict",
 ]
-
-
 async def extract_media_from_message(
     message,
     max_images: int = 2,
     timeout: float = 5.0,
     max_size: int = 8_388_608,
     user_id: Optional[int] = None,
-) -> List[str]:
-    """Extract up to max_images OCR text strings from a Discord message.
+) -> List[Tuple[str, float]]:
+    """Extract up to max_images (ocr_text, unsafe_score) tuples from a Discord message.
 
     Checks in order:
       (a) message.attachments - image files (png, jpg, jpeg, webp, gif), skip video
       (b) message.stickers - sticker images
       (c) message.embeds - image URLs from embeds (Tenor/Giphy thumbnails, etc.)
 
-    Returns a list of OCR text strings (one per image, empty string if no text detected).
+    Returns a list of (ocr_text, unsafe_score) tuples — one per image.
+    unsafe_score = P(NSFW) + P(NSFL) from ONNX NSFW detector (0.0 = clean).
     """
-    ocr_texts: List[str] = []
+    ocr_results: List[Tuple[str, float]] = []
 
     # (a) Attachments
     try:
         attachments = getattr(message, "attachments", []) or []
         for attachment in attachments:
-            if len(ocr_texts) >= max_images:
+            if len(ocr_results) >= max_images:
                 break
             filename = getattr(attachment, "filename", "") or ""
             if _is_video_extension(filename):
@@ -571,10 +809,10 @@ async def extract_media_from_message(
                 continue
             image_bytes = await download_image_bytes(url, timeout=timeout, max_size=max_size)
             if image_bytes:
-                text = await ocr_media_bytes(
+                text, unsafe = await ocr_media_bytes(
                     image_bytes, filename=filename, user_id=user_id, max_size=max_size
                 )
-                ocr_texts.append(text)
+                ocr_results.append((text, unsafe))
     except Exception as exc:
         logger.warning("Error processing attachments: %s", exc)
 
@@ -582,20 +820,20 @@ async def extract_media_from_message(
     try:
         stickers = getattr(message, "stickers", []) or []
         for sticker in stickers:
-            if len(ocr_texts) >= max_images:
+            if len(ocr_results) >= max_images:
                 break
             sticker_url = getattr(sticker, "url", None) or getattr(sticker, "image_url", None)
             if not sticker_url:
                 continue
             image_bytes = await download_image_bytes(sticker_url, timeout=timeout, max_size=max_size)
             if image_bytes:
-                text = await ocr_media_bytes(
+                text, unsafe = await ocr_media_bytes(
                     image_bytes,
                     filename=f"sticker_{getattr(sticker, 'id', 'unknown')}",
                     user_id=user_id,
                     max_size=max_size,
                 )
-                ocr_texts.append(text)
+                ocr_results.append((text, unsafe))
     except Exception as exc:
         logger.warning("Error processing stickers: %s", exc)
 
@@ -603,7 +841,7 @@ async def extract_media_from_message(
     try:
         embeds = getattr(message, "embeds", []) or []
         for embed in embeds:
-            if len(ocr_texts) >= max_images:
+            if len(ocr_results) >= max_images:
                 break
             embed_image = getattr(embed, "image", None)
             if embed_image and getattr(embed_image, "url", None):
@@ -616,11 +854,11 @@ async def extract_media_from_message(
                 continue
             image_bytes = await download_image_bytes(url, timeout=timeout, max_size=max_size)
             if image_bytes:
-                text = await ocr_media_bytes(
+                text, unsafe = await ocr_media_bytes(
                     image_bytes, filename="embed_image", user_id=user_id, max_size=max_size
                 )
-                ocr_texts.append(text)
+                ocr_results.append((text, unsafe))
     except Exception as exc:
         logger.warning("Error processing embeds: %s", exc)
 
-    return ocr_texts
+    return ocr_results

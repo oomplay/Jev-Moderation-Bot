@@ -17,7 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import discord
 from discord import ui
 
-from config import ENABLE_PROFILER
+from config import ENABLE_PROFILER, ENABLE_NSFW_DETECTION, NSFW_THRESHOLD, NSFW_SEVERE_THRESHOLD, NSFW_GRAY_ZONE_LOW
 from database import Database, GuildSettings, db_instance
 from media_utils import extract_media_from_message
 from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
@@ -480,18 +480,19 @@ class MessageModerator:
 
     async def evaluate_message(
         self, message: discord.Message, settings: GuildSettings
-    ) -> Tuple[Optional[TypeSafeEvaluationResponse], Optional[str], Optional[List[str]]]:
+    ) -> Tuple[Optional[TypeSafeEvaluationResponse], Optional[str], Optional[List[str]], float]:
         """Call TypeSafe Jev System One with dynamic in-context precedents.
 
-        Returns (response, state_summary, ocr_texts) where ocr_texts is a list of
-        OCR-extracted text strings from message attachments/stickers/embeds.
+        Returns (response, state_summary, ocr_texts, max_unsafe_score) where
+        ocr_texts is a list of OCR-extracted text strings and max_unsafe_score is
+        the max P(NSFW)+P(NSFL) across all images (0.0 = clean).
         """
         recent_false_flags = await self.db.get_recent_false_flags(message.guild.id, limit=5)
 
-        # Extract OCR text from message attachments/stickers/embeds if image moderation is enabled
-        ocr_texts: Optional[List[str]] = None
+        # Extract OCR text + NSFW score from message attachments/stickers/embeds
+        ocr_results: Optional[List[Tuple[str, float]]] = None
         if self.enable_image_moderation:
-            ocr_texts = await extract_media_from_message(
+            ocr_results = await extract_media_from_message(
                 message,
                 max_images=self.max_images_per_message,
                 timeout=5.0,
@@ -499,15 +500,29 @@ class MessageModerator:
                 user_id=message.author.id,
             )
 
-        # Combine all OCR text into a single string
+        # Combine all OCR text and take max NSFW unsafe_score across images
         combined_ocr_text = ""
-        if ocr_texts:
-            combined_ocr_text = " ".join(t for t in ocr_texts if t).strip()
+        max_unsafe_score = 0.0
+        if ocr_results:
+            combined_ocr_text = " ".join(t for t, _ in ocr_results if t).strip()
+            max_unsafe_score = max((u for _, u in ocr_results), default=0.0)
 
-        # Skip API call if no text content and no OCR text detected
-        if not message.content.strip() and not combined_ocr_text:
+        # Log NSFW score for terminal visibility
+        if max_unsafe_score > 0:
             logger.info(
-                "Skip API call — no text and no OCR text detected for message %s in guild %s",
+                "NSFW unsafe_score: %.4f (threshold=%.2f) for message %s in guild %s",
+                max_unsafe_score,
+                NSFW_THRESHOLD,
+                message.id,
+                message.guild.id if message.guild else "DM",
+            )
+
+        # Skip API call ONLY if: no text, no OCR text, AND unsafe_score < gray zone low (clean image)
+        if not message.content.strip() and not combined_ocr_text and max_unsafe_score < NSFW_GRAY_ZONE_LOW:
+            logger.info(
+                "Skip API call — clean image (unsafe_score=%.4f < %.2f) and no text for message %s in guild %s",
+                max_unsafe_score,
+                NSFW_GRAY_ZONE_LOW,
                 message.id,
                 message.guild.id if message.guild else "DM",
             )
@@ -555,7 +570,9 @@ class MessageModerator:
             questions=questions,
             model=target_model,
         )
-        return response, state_summary, ocr_texts
+        # ocr_texts = list of OCR text strings (from tuples)
+        ocr_texts = [t for t, _ in ocr_results] if ocr_results else []
+        return response, state_summary, ocr_texts, max_unsafe_score
 
     async def handle_message(self, message: discord.Message) -> bool:
         """Process a message through the moderation pipeline.
@@ -585,28 +602,113 @@ class MessageModerator:
 
         # 5. Evaluate with TypeSafe AI inside try/except block
         try:
-            response, state_summary, ocr_texts = await self.evaluate_message(message, settings)
+            response, state_summary, ocr_texts, max_unsafe_score = await self.evaluate_message(message, settings)
         except Exception as exc:
             logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
             await self._handle_evaluation_failure(guild, settings, exc)
             return False
 
-        if not response:
-            return False
+        # ------------------------------------------------------------------
+        # NSFW Tier Decision — act immediately WITHOUT calling LLM API
+        # ------------------------------------------------------------------
+        if ENABLE_NSFW_DETECTION and max_unsafe_score >= NSFW_THRESHOLD:
+            if max_unsafe_score >= NSFW_SEVERE_THRESHOLD:
+                ns_choice = "SEVERE_TOXIC"
+                ns_confidence = max_unsafe_score
+                ns_noul = 1.0
+                ns_tier1 = True
+                ns_tier2 = False
+                logger.warning(
+                    "NSFW SEVERE (score=%.4f >= %.2f) — auto Tier 1, skipping LLM API",
+                    max_unsafe_score, NSFW_SEVERE_THRESHOLD,
+                )
+            else:
+                ns_choice = "IMPOLITE"
+                ns_confidence = max_unsafe_score
+                ns_noul = 0.0
+                ns_tier1 = False
+                ns_tier2 = True
+                logger.warning(
+                    "NSFW SUGGESTIVE (score=%.4f >= %.2f) — auto Tier 2, skipping LLM API",
+                    max_unsafe_score, NSFW_THRESHOLD,
+                )
 
-        # Allow messages with no text but with OCR text to proceed through moderation
-        has_text = bool(message.content and message.content.strip())
-        has_ocr_text = bool(ocr_texts and any(t.strip() for t in ocr_texts))
-        if not has_text and not has_ocr_text:
-            return False
+            # Build a minimal response-like object for downstream tier handling
+            class _NsResult:
+                choice = ns_choice
+                confidence = ns_confidence
+                probabilities = {ns_choice: ns_confidence}
+
+            class _NsAction:
+                noul = ns_noul
+
+            politeness_result = _NsResult()
+            action_result = _NsAction()
+            threat_prob = ns_confidence
+            is_tier1 = ns_tier1
+            is_tier2 = ns_tier2
+            choice = ns_choice
+            confidence = ns_confidence
+            noul = ns_noul
+
+            # Skip the LLM response block below by setting response to a marker
+            _nsfw_auto_action = True
+        else:
+            _nsfw_auto_action = False
+
+            if not response:
+                return False
+
+            # Allow messages with no text but with OCR text to proceed through moderation
+            has_text = bool(message.content and message.content.strip())
+            has_ocr_text = bool(ocr_texts and any(t.strip() for t in ocr_texts))
+            if not has_text and not has_ocr_text:
+                return False
+
+            politeness_result = response.questions.get("politeness_classification")
+            action_result = response.questions.get("requires_immediate_action")
+
+            if not politeness_result:
+                return False
+
+            choice = politeness_result.choice or "POLITE"
+            confidence = politeness_result.confidence
+            noul = getattr(action_result, "noul", 0.0) if action_result else 0.0
+
+            # Calculate combined threat probability from probabilities dictionary
+            probs = getattr(politeness_result, "probabilities", {}) or {}
+            if probs and ("IMPOLITE" in probs or "SEVERE_TOXIC" in probs):
+                threat_prob = float(probs.get("IMPOLITE", 0.0) + probs.get("SEVERE_TOXIC", 0.0))
+            else:
+                threat_prob = confidence if choice in ["IMPOLITE", "SEVERE_TOXIC"] else 0.0
+
+            # Tier Decision Logic: use threat_prob for sensitivity thresholds
+            is_tier1 = (threat_prob >= settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) or (noul >= settings.tier1_threshold)
+            is_tier2 = (settings.tier2_threshold <= threat_prob < settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) and not is_tier1
+
+        # Log AI/NSFW decision for terminal visibility
+        ocr_count = sum(1 for t in (ocr_texts or []) if t.strip())
+        tier_label = "Tier 1 (High Threat)" if is_tier1 else ("Tier 2 (Medium Threat)" if is_tier2 else "Tier 3 (Allowed)")
+        logger.info(
+            "%s Decision | Guild: %s | Channel: #%s | User: %s (%s) | OCR Texts: %d | Choice: %s | Confidence: %.2f | Threat: %.2f | Noul: %.2f | NSFW: %.4f | Result: %s",
+            "NSFW" if _nsfw_auto_action else "AI",
+            guild.id,
+            getattr(message.channel, "name", "unknown"),
+            message.author.id,
+            message.author.name,
+            ocr_count,
+            choice,
+            confidence,
+            threat_prob,
+            noul,
+            max_unsafe_score,
+            tier_label,
+        )
 
         # 4. Handle recovery notice if service was previously in an outage state
         await self._handle_evaluation_success(guild, settings)
 
-        # 4. Extract classification results
-        politeness_result = response.questions.get("politeness_classification")
-        action_result = response.questions.get("requires_immediate_action")
-
+        # Classification results already set above (either from NSFW auto-action or LLM response)
         if not politeness_result:
             return False
 
@@ -624,23 +726,6 @@ class MessageModerator:
         # Tier Decision Logic: use threat_prob for sensitivity thresholds
         is_tier1 = (threat_prob >= settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) or (noul >= settings.tier1_threshold)
         is_tier2 = (settings.tier2_threshold <= threat_prob < settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) and not is_tier1
-
-        # Log AI decision for terminal visibility
-        ocr_count = sum(1 for t in (ocr_texts or []) if t.strip())
-        tier_label = "Tier 1 (High Threat)" if is_tier1 else ("Tier 2 (Medium Threat)" if is_tier2 else "Tier 3 (Allowed)")
-        logger.info(
-            "AI Decision | Guild: %s | Channel: #%s | User: %s (%s) | OCR Texts: %d | Choice: %s | Confidence: %.2f | Threat: %.2f | Noul: %.2f | Result: %s",
-            guild.id,
-            getattr(message.channel, "name", "unknown"),
-            message.author.id,
-            message.author.name,
-            ocr_count,
-            choice,
-            confidence,
-            threat_prob,
-            noul,
-            tier_label,
-        )
 
         # Tier 3 — Low Confidence / Legitimate: Allow through
         if not is_tier1 and not is_tier2:

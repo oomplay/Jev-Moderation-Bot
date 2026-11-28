@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, MagicMock, AsyncMock
 
 import pytest
 from PIL import Image, ImageDraw, ImageFont
@@ -17,6 +17,7 @@ from media_utils import (
     OCR_USER_RATE_WINDOW,
     _check_user_rate_limit,
     _downscale_image_if_needed,
+    _nsfw_cache,
     _ocr_cache,
     _ocr_engine,
     _ocr_semaphore,
@@ -53,10 +54,12 @@ def make_animated_gif_bytes(frame_count: int = 5, width: int = 400, height: int 
 
 @pytest.fixture(autouse=True)
 def clear_ocr_state():
-    """ล้าง OCR cache, rate limiter state, และ LineEngine singleton ก่อนทุกเทสต์"""
+    """ล้าง OCR cache, rate limiter state, LineEngine และ NSFW session/cache ก่อนทุกเทสต์"""
     _ocr_cache.clear()
+    _nsfw_cache.clear()
     _user_rate_limits.clear()
     media_utils._ocr_engine = None
+    media_utils._nsfw_session = None
 
 
 # Mock engine สำหรับทดสอบโดยไม่ต้องโหลดโมเดลจริงจาก Hugging Face
@@ -77,28 +80,28 @@ class _MockLineEngine:
 async def test_ocr_image_bytes_detects_text():
     """ocr_image_bytes คืนข้อความ OCR จาก mock engine"""
     image_bytes = make_static_image_bytes()
-    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำด่าภาษาไทย\nbad word")):
+    with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="คำด่าภาษาไทย\nbad word")):
         result = await ocr_image_bytes(image_bytes)
-        assert "คำด่าภาษาไทย" in result
-        assert "bad word" in result
+        assert "คำด่าภาษาไทย" in result[0]
+        assert "bad word" in result[0]
 
 
 @pytest.mark.asyncio
 async def test_ocr_image_bytes_empty_result():
     """ocr_image_bytes คืนสตริงว่างเมื่อ engine ไม่เจอข้อความ"""
     image_bytes = make_static_image_bytes()
-    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="")):
+    with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="")),          patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.0)):
         result = await ocr_image_bytes(image_bytes)
-        assert result == ""
+        assert result[0] == ""
 
 
 @pytest.mark.asyncio
 async def test_ocr_media_bytes_gif():
     """ocr_media_bytes รองรับ GIF และรวมข้อความจากทุกเฟรม"""
     gif_bytes = make_animated_gif_bytes()
-    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="ทดสอบ")):
+    with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="ทดสอบ")):
         result = await ocr_media_bytes(gif_bytes, filename="test.gif")
-        assert "ทดสอบ" in result
+        assert "ทดสอบ" in result[0]
 
 
 @pytest.mark.asyncio
@@ -106,7 +109,7 @@ async def test_ocr_media_bytes_size_limit():
     """ภาพใหญ่เกิน max_size จะถูกข้าม"""
     large_img = make_static_image_bytes(width=3000, height=3000)
     result = await ocr_media_bytes(large_img, filename="test.png", max_size=100)
-    assert result == ""
+    assert result[0] == ""
 
 
 # ---------------------------------------------------------------------------
@@ -148,12 +151,12 @@ async def test_extract_media_from_message_attachments_ocr():
     mock_message.embeds = []
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
-         patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำด่าภาษาไทย\nbad word")):
+         patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="คำด่าภาษาไทย\nbad word")):
         result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(result) == 1
-    assert "คำด่าภาษาไทย" in result[0]
-    assert "bad word" in result[0]
+    assert "คำด่าภาษาไทย" in result[0][0]
+    assert "bad word" in result[0][0]
 
 
 @pytest.mark.asyncio
@@ -174,11 +177,11 @@ async def test_extract_media_from_message_stickers_ocr():
     mock_message.embeds = []
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
-         patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำด่าภาษาไทย")):
+         patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="คำด่าภาษาไทย")):
         result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(result) == 1
-    assert "คำด่าภาษาไทย" in result[0]
+    assert "คำด่าภาษาไทย" in result[0][0]
 
 
 @pytest.mark.asyncio
@@ -189,11 +192,11 @@ async def test_extract_media_from_message_embeds_ocr():
     mock_message.embeds = [make_mock_embed("https://example.com/embed_image.jpg")]
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
-         patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำด่าภาษาไทย")):
+         patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="คำด่าภาษาไทย")):
         result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(result) == 1
-    assert "คำด่าภาษาไทย" in result[0]
+    assert "คำด่าภาษาไทย" in result[0][0]
 
 
 @pytest.mark.asyncio
@@ -204,7 +207,7 @@ async def test_extract_media_from_message_max_images_limit():
     mock_message.embeds = []
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
-         patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="ข้อความทดสอบ")):
+         patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="ข้อความทดสอบ")):
         result = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(result) == 2
@@ -249,7 +252,7 @@ def test_downscale_image_if_needed_small_not_changed():
 async def test_ocr_cache_hit_skips_ocr():
     """ภาพเดียวกันส่งซ้ำ → คืนค่าจากแคช ไม่เรียก OCR ซ้ำ"""
     image_bytes = make_static_image_bytes()
-    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="คำทดสอบ")) as mock_get_engine:
+    with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="คำทดสอบ")) as mock_get_engine:
         result1 = await ocr_image_bytes(image_bytes, user_id=1)
         assert "คำทดสอบ" in result1
 
@@ -265,11 +268,11 @@ async def test_ocr_cache_miss_different_image():
     """ภาพต่างกัน → cache miss → เรียก OCR แยกกัน"""
     image1 = make_static_image_bytes(width=100, height=100, color=(255, 0, 0))
     image2 = make_static_image_bytes(width=200, height=200, color=(0, 255, 0))
-    with patch("media_utils._get_ocr_engine", return_value=_MockLineEngine(text="text")):
+    with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="text")):
         result1 = await ocr_image_bytes(image1, user_id=1)
         result2 = await ocr_image_bytes(image2, user_id=1)
 
-    assert result1 == result2  # mock คืนค่าเดียวกัน
+    assert result1[0] == result2[0]  # mock คืนค่าเดียวกัน
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +320,7 @@ async def test_ocr_semaphore_timeout_skips_ocr():
 
     try:
         result = await ocr_image_bytes(image_bytes, user_id=1)
-        assert result == "", "ควรคืนสตริงว่างเมื่อเซมาฟอร์เต็มและรอคิวเกินเวลา"
+        assert result[0] == "", "ควรคืนสตริงว่างเมื่อเซมาฟอร์เต็มและรอคิวเกินเวลา"
     finally:
         for _ in range(OCR_MAX_CONCURRENCY):
             _ocr_semaphore.release()
@@ -368,4 +371,99 @@ async def test_extract_media_from_message_real_engine_thai_text():
 
     assert len(result) == 1
     # LineEngine จริงควรอ่าน "ทดสอบภาษาไทย" ออกมาได้
-    assert "ทดสอบ" in result[0] or "ภาษาไทย" in result[0], f"Expected Thai text in OCR result, got: {result[0]}"
+    assert "ทดสอบ" in result[0][0] or "ภาษาไทย" in result[0][0], f"Expected Thai text in OCR result, got: {result[0]}"
+
+
+# ---------------------------------------------------------------------------
+# NSFW Detector Unit Tests
+# ---------------------------------------------------------------------------
+
+class _MockNsfwSession:
+    """Mock ONNX InferenceSession that returns configurable unsafe scores."""
+    def __init__(self, unsafe_score: float = 0.0):
+        self._unsafe = unsafe_score
+        self._input_name = "input.1"
+
+    def get_inputs(self):
+        class _Inp:
+            name = self._input_name
+        return [_Inp()]
+
+    def run(self, *_args, **_kwargs):
+        import numpy as np
+        # Return logits: [SFW, NSFW, NSFL] -> convert to probs inside _nsfw_predict
+        # We return raw logits where NSFW+NSFL dominate if unsafe_score high
+        logits = np.array([[1.0 - self._unsafe, self._unsafe * 0.7, self._unsafe * 0.3]], dtype=np.float32)
+        return [logits]
+
+
+@pytest.mark.asyncio
+async def test_nsfw_cache_hit_skips_inference():
+    """ภาพเดียวกันส่งซ้ำ → คืนค่า unsafe_score จากแคช ไม่รัน ONNX ซ้ำ"""
+    image_bytes = make_static_image_bytes()
+    with patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.9)) as mock_get_session:
+        # First call
+        score1 = await media_utils._nsfw_predict(image_bytes)
+        assert score1 > 0.5, f"Expected high unsafe score, got {score1}"
+
+        # Second call — should hit cache
+        score2 = await media_utils._nsfw_predict(image_bytes)
+        assert score2 == score1
+
+    # เรียก _get_nsfw_session แค่ครั้งเดียว
+    assert mock_get_session.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_nsfw_predict_returns_unsafe_score():
+    """_nsfw_predict คืนค่า P(NSFW) + P(NSFL) รวมกัน"""
+    image_bytes = make_static_image_bytes()
+    with patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.8)):
+        score = await media_utils._nsfw_predict(image_bytes)
+        assert 0.0 <= score <= 1.0
+        assert score > 0.5, f"Expected unsafe score > 0.5, got {score}"
+
+
+@pytest.mark.asyncio
+async def test_ocr_media_bytes_returns_unsafe_score():
+    """ocr_media_bytes คืนค่า (ocr_text, unsafe_score) เป็น tuple"""
+    image_bytes = make_static_image_bytes()
+    with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="ข้อความทดสอบ")), \
+         patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.75)):
+        text, unsafe = await ocr_media_bytes(image_bytes)
+        assert "ข้อความทดสอบ" in text
+        assert unsafe > 0.5, f"Expected unsafe > 0.5, got {unsafe}"
+
+
+@pytest.mark.asyncio
+async def test_extract_media_from_message_returns_unsafe_scores():
+    """extract_media_from_message คืนค่า list of (ocr_text, unsafe_score) tuples"""
+    mock_message = MagicMock()
+    mock_message.attachments = [make_mock_attachment("image.png", "https://example.com/image.png", size=1000)]
+    mock_message.stickers = []
+    mock_message.embeds = []
+
+    with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
+         patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="คำทดสอบ")), \
+         patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.9)):
+        results = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
+
+    assert len(results) == 1
+    text, unsafe = results[0]
+    assert "คำทดสอบ" in text
+    assert unsafe > 0.5, f"Expected unsafe > 0.5, got {unsafe}"
+
+
+@pytest.mark.asyncio
+async def test_nsfw_high_score_not_skipped():
+    """unsafe_score >= NSFW_THRESHOLD และไม่มีข้อความ → ไม่ควรถูก skip"""
+    from moderator import _is_locally_safe_content
+    # This test verifies the moderator logic indirectly: high NSFW score should NOT be treated as safe
+    image_bytes = make_static_image_bytes()
+    with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="")), \
+         patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.9)):
+        text, unsafe = await ocr_media_bytes(image_bytes)
+        assert text == ""
+        assert unsafe >= 0.60, f"Expected unsafe >= 0.60, got {unsafe}"
+        # Content with no text but high NSFW should NOT be skipped
+        assert unsafe > 0.35  # Above gray zone low

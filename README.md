@@ -109,9 +109,16 @@ CUSTOM_API_VISION_TIMEOUT=20.0
 # OCR production hardening settings
 OCR_MAX_DIMENSION=1280
 OCR_MAX_CONCURRENCY=2
+OCR_WORKERS=1
 OCR_QUEUE_TIMEOUT=5.0
 OCR_USER_RATE_LIMIT=3
 OCR_USER_RATE_WINDOW=30.0
+
+# NSFW / Suggestive Image Detection (Lightweight INT8 ONNX on CPU)
+ENABLE_NSFW_DETECTION=true
+NSFW_THRESHOLD=0.60
+NSFW_SEVERE_THRESHOLD=0.85
+NSFW_GRAY_ZONE_LOW=0.35
 
 # Optional Database Path (defaults to bot_data.db)
 DATABASE_PATH=bot_data.db
@@ -195,9 +202,14 @@ POLITE / IMPOLITE / SEVERE_TOXIC → Tier 決定 → ลบข้อความ
 | :--- | :--- | :--- |
 | `OCR_MAX_DIMENSION` | `1280` | Max width/height (px) before downscaling (applies to static images and GIF canvas frames) |
 | `OCR_MAX_CONCURRENCY` | `2` | Maximum concurrent OCR workers across the entire bot |
+| `OCR_WORKERS` | `1` | LineEngine spawn workers (1 to save ~90 MB RAM) |
 | `OCR_QUEUE_TIMEOUT` | `5.0` | Max seconds to wait for semaphore before skipping OCR safely |
 | `OCR_USER_RATE_LIMIT` | `3` | Max OCR calls per user within the rate window |
 | `OCR_USER_RATE_WINDOW` | `30.0` | Rate window in seconds for per-user sliding window |
+| `ENABLE_NSFW_DETECTION` | `true` | Enable NSFW/suggestive image detection via ONNX INT8 |
+| `NSFW_THRESHOLD` | `0.60` | Unsafe score threshold for automatic moderation action |
+| `NSFW_SEVERE_THRESHOLD` | `0.85` | Score threshold for Tier 1 SEVERE_TOXIC (skip LLM API) |
+| `NSFW_GRAY_ZONE_LOW` | `0.35` | Below this score + no text → skip API call entirely |
 
 ### DM & Mod-Log When Profanity Detected in Image
 
