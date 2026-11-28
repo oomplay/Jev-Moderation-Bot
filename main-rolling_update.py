@@ -233,6 +233,104 @@ def _env_file_exists() -> bool:
     return os.path.isfile(".env")
 
 
+def _parse_env_keys(content: str) -> set[str]:
+    """
+    แยก Key ทั้งหมดจากเนื้อหาไฟล์ .env (รวมบรรทัดที่คอมเมนต์ไว้แล้ว เช่น # KEY=value)
+    เพื่อใช้ตรวจสอบว่า key ใดมีอยู่แล้ว จะได้ไม่เติมซ้ำกวนใจผู้ใช้
+    """
+    keys: set[str] = set()
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # ลบ # นำหน้าออกถ้ามี (รองรับบรรทัดคอมเมนต์เช่น # KEY=value)
+        if stripped.startswith("#"):
+            stripped = stripped[1:].strip()
+        if "=" in stripped:
+            key = stripped.split("=", 1)[0].strip()
+            if key:
+                keys.add(key)
+    return keys
+
+
+def sync_missing_env_keys(env_path: str, example_path: str, commit_sha: str) -> None:
+    """
+    ต่อท้ายไฟล์ .env ด้วยตัวแปรใหม่ที่มีอยู่ใน .env.example แต่ยังไม่มีใน .env
+    โดยไม่แก้ไข ลบ หรือเรียงลำดับเนื้อหาเดิมใน .env แม้แต่ตัวอักษรเดียว
+
+    - หากไม่มีไฟล์ .env → ข้าม (ไม่สร้างไฟล์ปลอมทับ)
+    - หากไม่มีไฟล์ .env.example → ข้าม
+    - นำเฉพาะบรรทัดตัวแปรที่ขาดหายไป ต่อท้ายสุดของไฟล์ .env เท่านั้น
+    - คั่นด้วยส่วนหัว/ท้ายที่ระบุ commit sha อย่างชัดเจน
+    - พิมพ์แจ้งใน Console ว่าเพิ่มตัวแปรใหม่ชื่ออะไรบ้าง
+    """
+    # หากไม่มีไฟล์ .env ให้ข้าม (ไม่สร้างไฟล์ปลอมทับ)
+    if not os.path.isfile(env_path):
+        return
+
+    # หากไม่มีไฟล์ .env.example ให้ข้าม
+    if not os.path.isfile(example_path):
+        return
+
+    # อ่านเนื้อหา .env เดิม
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            env_content = f.read()
+    except (OSError, IOError) as exc:
+        print(f"[update] warning: cannot read {env_path}: {exc}")
+        return
+
+    # รวบรวม Key ทั้งหมดที่มีอยู่แล้วใน .env (รวมบรรทัดที่คอมเมนต์ไว้)
+    existing_keys = _parse_env_keys(env_content)
+
+    # อ่าน .env.example เพื่อหา Key ใหม่
+    try:
+        with open(example_path, "r", encoding="utf-8") as f:
+            example_content = f.read()
+    except (OSError, IOError) as exc:
+        print(f"[update] warning: cannot read {example_path}: {exc}")
+        return
+
+    # หา Key ใหม่ที่ยังไม่มีใน .env (รักษาลำดับจาก .env.example)
+    new_keys: list[str] = []
+    new_lines: list[str] = []
+    for line in example_content.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        check_line = stripped
+        if check_line.startswith("#"):
+            check_line = check_line[1:].strip()
+        if "=" not in check_line:
+            continue
+        key = check_line.split("=", 1)[0].strip()
+        if not key:
+            continue
+        if key not in existing_keys:
+            new_keys.append(key)
+            new_lines.append(line)
+
+    if not new_keys:
+        return
+
+    # ต่อท้ายไฟล์ .env ด้วยตัวแปรใหม่เท่านั้น
+    sha_short = commit_sha[:7] if commit_sha else "unknown"
+    header = f"\n# --- Auto-added new settings (commit {sha_short}) ---\n"
+    footer = f"# --- End of auto-added settings (commit {sha_short}) ---\n"
+
+    try:
+        with open(env_path, "a", encoding="utf-8") as f:
+            f.write(header)
+            for line in new_lines:
+                f.write(line + "\n")
+            f.write(footer)
+    except (OSError, IOError) as exc:
+        print(f"[update] warning: cannot append to {env_path}: {exc}")
+        return
+
+    print(f"[update] auto-added {len(new_keys)} new env key(s): {', '.join(new_keys)}")
+
+
 def _main_py_exists() -> bool:
     """ตรวจสอบว่าไฟล์ main.py มีอยู่จริงหรือไม่"""
     return os.path.isfile("main.py")
@@ -290,6 +388,9 @@ def run() -> None:
     except FileExistsError:
         pass
     _safe_extract_tar(tarball_path, ".")
+
+    # ---- ขั้นตอนที่ 5.5: ซิงก์ตัวแปร .env ใหม่ที่ขาดหายไปจาก .env.example ----
+    sync_missing_env_keys(".env", ".env.example", remote_sha)
 
     # ---- ขั้นตอนที่ 6: ตรวจสอบ requirements.txt เปลี่ยนหรือไม่ ----
     new_req_hash = _env_sha256("requirements.txt")

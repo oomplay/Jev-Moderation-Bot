@@ -376,3 +376,89 @@ def test_read_local_sha_returns_hash(ru_module, tmp_proj):
 def test_write_local_sha_writes_file(ru_module, tmp_proj):
     ru_module._write_local_sha("xyz789")
     assert Path(".version_sha").read_text().strip() == "xyz789"
+
+
+# ---------------------------------------------------------------------------
+# (ญ) sync_missing_env_keys — ต่อท้ายตัวแปรใหม่จาก .env.example โดยไม่แตะเนื้อหาเดิม
+# ---------------------------------------------------------------------------
+
+def test_sync_missing_env_keys_appends_new_keys(ru_module, tmp_proj):
+    """เมื่อ .env.example มีตัวแปรใหม่ 2 ตัว ค่าเดิมใน .env ต้องอยู่ครบ และมีเฉพาะตัวแปรใหม่ถูกต่อท้าย"""
+    Path(".env").write_text("DISCORD_TOKEN=my_secret_token\n")
+    Path(".env.example").write_text(
+        "DISCORD_TOKEN=your_discord_bot_token_here\n"
+        "TYPESAFE_API_KEY=your_typesafe_api_key_here\n"
+        "CUSTOM_API_BASE_URL=https://api.openai.com/v1\n"
+    )
+
+    ru_module.sync_missing_env_keys(".env", ".env.example", "abc123def456789")
+
+    env_content = Path(".env").read_text()
+    # ค่าเดิมต้องอยู่ครบ ไม่ถูกแก้ไข
+    assert "DISCORD_TOKEN=my_secret_token\n" in env_content
+    # ตัวแปรใหม่ 2 ตัวต้องถูกต่อท้าย
+    assert "TYPESAFE_API_KEY=your_typesafe_api_key_here\n" in env_content
+    assert "CUSTOM_API_BASE_URL=https://api.openai.com/v1\n" in env_content
+    # ต้องมี header และ footer กั้นชัดเจน
+    assert "# --- Auto-added new settings (commit abc123d) ---" in env_content
+    assert "# --- End of auto-added settings (commit abc123d) ---" in env_content
+
+
+def test_sync_missing_env_keys_idempotent(ru_module, tmp_proj):
+    """รันซ้ำรอบที่สองต้องไม่เพิ่มตัวแปรเดิมซ้ำเบิ้ลเข้าไปอีก"""
+    Path(".env").write_text("DISCORD_TOKEN=my_secret_token\n")
+    Path(".env.example").write_text(
+        "DISCORD_TOKEN=your_discord_bot_token_here\n"
+        "TYPESAFE_API_KEY=your_typesafe_api_key_here\n"
+    )
+
+    ru_module.sync_missing_env_keys(".env", ".env.example", "abc123def456789")
+    ru_module.sync_missing_env_keys(".env", ".env.example", "abc123def456789")
+
+    env_content = Path(".env").read_text()
+    # TYPESAFE_API KEY ต้องมีแค่ 1 ครั้งเท่านั้น
+    assert env_content.count("TYPESAFE_API_KEY") == 1
+    # DISCORD_TOKEN ต้องมีแค่ 1 ครั้ง (ค่าเดิม ไม่ถูกเขียนทับ)
+    assert env_content.count("DISCORD_TOKEN") == 1
+
+
+def test_sync_missing_env_keys_skips_commented_keys(ru_module, tmp_proj):
+    """ตัวแปรที่ถูกคอมเมนต์ไว้แล้วใน .env ต้องไม่ถูกเติมซ้ำ"""
+    Path(".env").write_text("# DISCORD_TOKEN=old_value\nCUSTOM_API_BASE_URL=https://existing.example.com\n")
+    Path(".env.example").write_text(
+        "DISCORD_TOKEN=your_discord_bot_token_here\n"
+        "CUSTOM_API_BASE_URL=https://api.openai.com/v1\n"
+        "NEW_VARIABLE=new_value\n"
+    )
+
+    ru_module.sync_missing_env_keys(".env", ".env.example", "abc123def456789")
+
+    env_content = Path(".env").read_text()
+    # DISCORD_TOKEN ถูกคอมเมนต์ไว้แล้ว → ไม่ควรเติมซ้ำ
+    assert env_content.count("DISCORD_TOKEN") == 1
+    # CUSTOM_API_BASE_URL มีอยู่แล้ว → ไม่ควรเติมซ้ำ
+    assert env_content.count("CUSTOM_API_BASE_URL") == 1
+    # NEW_VARIABLE ไม่มีอยู่เลย → ต้องถูกเติม
+    assert "NEW_VARIABLE=new_value\n" in env_content
+
+
+def test_sync_missing_env_keys_skips_when_no_env_file(ru_module, tmp_proj):
+    """หากไม่มีไฟล์ .env ให้ข้าม (ไม่สร้างไฟล์ปลอมทับ)"""
+    Path(".env.example").write_text("NEW_VARIABLE=new_value\n")
+    Path(".env").unlink()  # ลบ .env ที่ fixture สร้างไว้ เพื่อทดสอบกรณีไม่มีไฟล์
+
+    # ไม่ควร raise exception หรือสร้าง .env ขึ้นมาใหม่
+    ru_module.sync_missing_env_keys(".env", ".env.example", "abc123def456789")
+
+    assert not Path(".env").exists()
+
+
+def test_sync_missing_env_keys_skips_when_no_example_file(ru_module, tmp_proj):
+    """หากไม่มีไฟล์ .env.example ให้ข้าม"""
+    Path(".env").write_text("DISCORD_TOKEN=my_secret_token\n")
+
+    # ไม่ควร raise exception
+    ru_module.sync_missing_env_keys(".env", ".env.example", "abc123def456789")
+
+    env_content = Path(".env").read_text()
+    assert env_content == "DISCORD_TOKEN=my_secret_token\n"
