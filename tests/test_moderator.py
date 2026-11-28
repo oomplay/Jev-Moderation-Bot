@@ -20,6 +20,7 @@ from moderator import (
     send_user_dm,
 )
 from typesafe import AsyncTypeSafe, QuestionResult, TypeSafeEvaluationResponse
+from media_utils import extract_media_from_message
 
 TEST_MOD_DB = "test_moderator_data.db"
 
@@ -581,3 +582,103 @@ async def test_ban_confirm_view_execution(db: Database):
 class unittest_any:
     def __eq__(self, other):
         return True
+
+
+# ---------------------------------------------------------------------------
+# NSFW Fast-Path End-to-End Tests (moderator.handle_message)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_nsfw_fast_path_unsafe_score_0_80(db: Database):
+    """End-to-End: unsafe_score = 0.80, message.content = "" → ลบรูปสำเร็จ, ส่ง DM สำเร็จ,
+    บันทึก mod-log สำเร็จ, ไม่เกิด UnboundLocalError, self.client.evaluate ไม่ถูกเรียกเลย."""
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    moderator = MessageModerator(client=client, db=db)
+
+    guild_id = 100
+    author_id = 200
+
+    # Configure mod-log channel
+    mod_channel = AsyncMock(spec=discord.TextChannel)
+    mod_channel.id = 999
+    mod_channel.send = AsyncMock()
+    perms = MagicMock(spec=discord.Permissions)
+    perms.view_channel = True
+    perms.send_messages = True
+    perms.embed_links = True
+    mod_channel.permissions_for = MagicMock(return_value=perms)
+
+    await db.set_mod_log_channel(guild_id, 999)
+
+    # Message with NO text content, only image with high NSFW score
+    msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
+    msg.guild.get_channel = MagicMock(return_value=mod_channel)
+
+    # Mock extract_media_from_message to return (ocr_text="", unsafe_score=0.80)
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80)]):
+        was_moderated = await moderator.handle_message(msg)
+
+    # Message should be deleted
+    assert was_moderated is True
+    msg.delete.assert_called_once()
+
+    # DM should be sent
+    msg.author.send.assert_called_once()
+
+    # Mod log should receive alert
+    mod_channel.send.assert_called_once()
+
+    # client.evaluate must NOT be called (0 LLM HTTP requests)
+    client.evaluate.assert_not_called()
+
+    # Offense should be recorded
+    assert await db.get_active_offense_count(guild_id, author_id) == 1
+
+
+@pytest.mark.asyncio
+async def test_nsfw_fast_path_sfw_score_below_threshold(db: Database):
+    """End-to-End: unsafe_score = 0.10 (< 0.60), message.content = "" → ไม่ลบ, ไม่ส่ง DM, client.evaluate ไม่ถูกเรียก."""
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    moderator = MessageModerator(client=client, db=db)
+
+    guild_id = 100
+    author_id = 200
+
+    msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
+    msg.guild.get_channel = MagicMock(return_value=AsyncMock())
+
+    # Mock extract_media_from_message to return (ocr_text="", unsafe_score=0.10)
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.10)]):
+        was_moderated = await moderator.handle_message(msg)
+
+    # Message should NOT be deleted (below threshold, no text)
+    assert was_moderated is False
+    msg.delete.assert_not_called()
+    msg.author.send.assert_not_called()
+    client.evaluate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_nsfw_gray_zone_calls_llm(db: Database):
+    """End-to-End: unsafe_score = 0.50 (gray zone 0.35-0.60), message has text → เรียก LLM ปกติ."""
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    moderator = MessageModerator(client=client, db=db)
+
+    guild_id = 100
+    author_id = 200
+
+    msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="สวัสดีครับทุกคน")
+    msg.guild.get_channel = MagicMock(return_value=AsyncMock())
+
+    # Mock extract_media_from_message to return (ocr_text="", unsafe_score=0.50)
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.50)]), \
+         patch("moderator.build_state_summary", return_value="test state"):
+        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.95, 0.01))
+        was_moderated = await moderator.handle_message(msg)
+
+    # LLM should be called (gray zone → LLM decides)
+    client.evaluate.assert_called_once()
+    assert was_moderated is False  # POLITE → allowed

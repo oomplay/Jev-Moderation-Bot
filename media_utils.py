@@ -60,7 +60,7 @@ NSFW_MODEL_DIR = Path(__file__).resolve().parent / ".models" / "nsfw_detector"
 NSFW_REPO_ID = "OwenElliott/image-safety-classifier-s"
 NSFW_MODEL_FILENAME = "image-safety-classifier-s.onnx"
 NSFW_INT8_FILENAME = "image-safety-classifier-s_int8.onnx"
-NSFW_LABELS = ["SFW", "NSFW", "NSFL"]  # order matches model output classes
+NSFW_LABELS = ["NSFL", "NSFW", "SFW"]  # order matches config.json label_names (index 0=NSFL, 1=NSFW, 2=SFW)
 
 _nsfw_session = None
 _nsfw_session_lock = asyncio.Lock()
@@ -503,18 +503,20 @@ async def _nsfw_predict(png_bytes: bytes) -> float:
     def _run_inference() -> float:
         try:
             img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-            img = img.resize((224, 224), Image.Resampling.LANCZOS)
-            arr = np.array(img, dtype=np.float32) / 255.0
-            arr = arr.transpose(2, 0, 1)[None, ...]  # NCHW
+            # NOTE: OwenElliott/image-safety-classifier-s ONNX graph already
+            # contains its own normalization layer. Feed raw 0-255 uint8 pixels
+            # (no /255, no ImageNet mean/std). Feeding normalized values caused
+            # constant ~0.75 unsafe scores for ALL images.
+            img = img.resize((224, 224), Image.Resampling.BICUBIC)
+            arr = np.array(img, dtype=np.float32)  # raw 0-255
+            arr = arr.transpose(2, 0, 1)[None, ...]  # NCHW [1, 3, 224, 224]
             input_name = session.get_inputs()[0].name
             outputs = session.run(None, {input_name: arr})
-            logits = outputs[0].flatten()  # outputs[0] shape [1, num_classes] -> flatten to [num_classes]
-            # softmax
-            exp_logits = np.exp(logits - np.max(logits))
-            probs = exp_logits / np.sum(exp_logits)
-            # unsafe = NSFW + NSFL (index 1 and 2)
-            unsafe = float(probs[1] + probs[2]) if len(probs) >= 3 else float(probs[1])
-            return unsafe
+            # ONNX graph output name "probabilities" — softmax already applied in graph.
+            probs = outputs[0].flatten()  # shape [3]: [NSFL, NSFW, SFW]
+            # unsafe = P(NSFW) + P(NSFL) = index 1 + index 0
+            unsafe = float(probs[1] + probs[0]) if len(probs) >= 3 else float(probs[1])
+            return max(0.0, min(1.0, unsafe))
         except Exception as exc:
             logger.exception("NSFW ONNX inference failed: %s", exc)
             return 0.0

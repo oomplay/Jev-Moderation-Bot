@@ -13,6 +13,7 @@ import datetime
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
+from media_utils import extract_media_from_message
 
 import discord
 from discord import ui
@@ -580,6 +581,46 @@ class MessageModerator:
         Returns True if a moderation action was taken (message deleted),
         or False if message was allowed through (Tier 3 or error).
         """
+        # ------------------------------------------------------------------
+        # Declare ALL variables up front so NSFW fast-path and LLM path
+        # both leave every variable defined for the punishment/DM/mod-log
+        # section below. Prevents UnboundLocalError.
+        # ------------------------------------------------------------------
+        guild = None
+        settings = None
+        response = None
+        state_summary = ""
+        ocr_texts: Optional[List[str]] = []
+        max_unsafe_score = 0.0
+
+        has_text = False
+        has_ocr_text = False
+        choice = "POLITE"
+        confidence = 0.0
+        noul = 0.0
+        threat_prob = 0.0
+        is_tier1 = False
+        is_tier2 = False
+        politeness_result = None
+        action_result = None
+        content_preview = "[ไม่มีข้อความ]"
+        dm_body = ""
+        dm_container = None
+        dm_delivered = False
+        offense_id = 0
+        current_offense_num = 1
+        action_taken = ""
+        timeout_minutes = 0
+        accent_color = 0xE67E22
+        tier_label = "Tier 3 (Allowed)"
+        tier_label_thai = "ระดับต่ำ (ปลอดภัย)"
+        warning_headline = ""
+        clean_content = ""
+        alert_body = ""
+        alert_container = None
+        action_view = None
+        _nsfw_auto_action = False
+
         # 1. Ignore bots & DMs
         if message.author.bot or not message.guild:
             return False
@@ -600,12 +641,45 @@ class MessageModerator:
             )
             return False
 
-        # 5. Evaluate with TypeSafe AI inside try/except block
-        try:
-            response, state_summary, ocr_texts, max_unsafe_score = await self.evaluate_message(message, settings)
-        except Exception as exc:
-            logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
-            await self._handle_evaluation_failure(guild, settings, exc)
+        # ------------------------------------------------------------------
+        # Extract OCR + NSFW FIRST (before LLM) so we can skip LLM entirely
+        # when NSFW threshold is exceeded — ZERO LLM HTTP requests in that case.
+        # ------------------------------------------------------------------
+        ocr_results: Optional[List[Tuple[str, float]]] = None
+        if self.enable_image_moderation:
+            ocr_results = await extract_media_from_message(
+                message,
+                max_images=self.max_images_per_message,
+                timeout=5.0,
+                max_size=self.max_image_file_size,
+                user_id=message.author.id,
+            )
+
+        # Combine all OCR text and take max NSFW unsafe_score across images
+        combined_ocr_text = ""
+        if ocr_results:
+            combined_ocr_text = " ".join(t for t, _ in ocr_results if t).strip()
+            max_unsafe_score = max((u for _, u in ocr_results), default=0.0)
+
+        # Log NSFW score for terminal visibility
+        if max_unsafe_score > 0:
+            logger.info(
+                "NSFW unsafe_score: %.4f (threshold=%.2f) for message %s in guild %s",
+                max_unsafe_score,
+                NSFW_THRESHOLD,
+                message.id,
+                guild.id if guild else "DM",
+            )
+
+        # Skip API call ONLY if: no text, no OCR text, AND unsafe_score < gray zone low (clean image)
+        if not message.content.strip() and not combined_ocr_text and max_unsafe_score < NSFW_GRAY_ZONE_LOW:
+            logger.info(
+                "Skip API call — clean image (unsafe_score=%.4f < %.2f) and no text for message %s in guild %s",
+                max_unsafe_score,
+                NSFW_GRAY_ZONE_LOW,
+                message.id,
+                guild.id if guild else "DM",
+            )
             return False
 
         # ------------------------------------------------------------------
@@ -655,6 +729,15 @@ class MessageModerator:
             _nsfw_auto_action = True
         else:
             _nsfw_auto_action = False
+
+            # 5. Evaluate with TypeSafe AI inside try/except block
+            try:
+                response, state_summary, ocr_texts_from_api, _ = await self.evaluate_message(message, settings)
+                ocr_texts = ocr_texts_from_api or []
+            except Exception as exc:
+                logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
+                await self._handle_evaluation_failure(guild, settings, exc)
+                return False
 
             if not response:
                 return False
@@ -707,25 +790,6 @@ class MessageModerator:
 
         # 4. Handle recovery notice if service was previously in an outage state
         await self._handle_evaluation_success(guild, settings)
-
-        # Classification results already set above (either from NSFW auto-action or LLM response)
-        if not politeness_result:
-            return False
-
-        choice = politeness_result.choice or "POLITE"
-        confidence = politeness_result.confidence
-        noul = getattr(action_result, "noul", 0.0) if action_result else 0.0
-
-        # Calculate combined threat probability from probabilities dictionary
-        probs = getattr(politeness_result, "probabilities", {}) or {}
-        if probs and ("IMPOLITE" in probs or "SEVERE_TOXIC" in probs):
-            threat_prob = float(probs.get("IMPOLITE", 0.0) + probs.get("SEVERE_TOXIC", 0.0))
-        else:
-            threat_prob = confidence if choice in ["IMPOLITE", "SEVERE_TOXIC"] else 0.0
-
-        # Tier Decision Logic: use threat_prob for sensitivity thresholds
-        is_tier1 = (threat_prob >= settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) or (noul >= settings.tier1_threshold)
-        is_tier2 = (settings.tier2_threshold <= threat_prob < settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) and not is_tier1
 
         # Tier 3 — Low Confidence / Legitimate: Allow through
         if not is_tier1 and not is_tier2:
