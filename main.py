@@ -7,6 +7,7 @@ real-time on_message moderation pipeline.
 from __future__ import annotations
 
 import asyncio
+import aiosqlite
 import csv
 import datetime
 import io
@@ -15,6 +16,7 @@ import logging
 import sys
 import time
 import typing
+from collections import OrderedDict
 from typing import Literal, Optional
 from database import db_instance
 
@@ -23,9 +25,20 @@ from discord import app_commands
 from discord.ext import commands
 
 import config
-from config import ENABLE_PROFILER, get_providers
+from config import (
+    ENABLE_PROFILER,
+    get_providers,
+    NICKNAME_CHECK_COOLDOWN,
+    NICKNAME_FALLBACK,
+    NICKNAME_GUARD_ENABLED,
+)
 from database import db_instance
-from moderator import MessageModerator
+from moderator import (
+    MessageModerator,
+    load_db_blocked_domains,
+    load_db_ignored_channels,
+    reload_db_channel_config,
+)
 from profiler import evaluate_user_profile
 from profile_views import ChannelSelectFallbackView, ProfileReportView, scrape_channel_history
 from typesafe import AsyncTypeSafe, ProviderConfig
@@ -167,6 +180,275 @@ async def _db_cleanup_loop() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Nickname Guard helper functions (Phase 4)
+# ---------------------------------------------------------------------------
+
+
+def _is_nickname_locally_blocked(nickname: str, guild_id: int) -> bool:
+    """ด่านแรก (0 API): ตรวจชื่อเล่นกับ Local URL Guard (โดเมนต้องห้าม + ลิงก์เชิญดิสคอร์ด)."""
+    from urllib.parse import urlparse
+
+    from moderator import _BLOCKED_DOMAIN_SET, _DB_BLOCKED_DOMAINS, _DISCORD_INVITE_RE, _URL_RE
+
+    # Check blocked domains (union of .env + DB)
+    blocked_domains = set(_BLOCKED_DOMAIN_SET)
+    if guild_id:
+        blocked_domains |= _DB_BLOCKED_DOMAINS.get(guild_id, set())
+
+    urls = _URL_RE.findall(nickname)
+    for url in urls:
+        try:
+            host = urlparse(url).hostname or ""
+            host_lower = host.lower()
+        except Exception:
+            continue
+        for blocked in blocked_domains:
+            if host_lower == blocked or host_lower.endswith("." + blocked):
+                return True
+        # Check Discord invite links
+        if _DISCORD_INVITE_RE.match(url):
+            return True
+    # ตรวจสอบโดเมนแบบเปล่าๆ (ไม่มี http:// prefix) ในชื่อเล่น
+    nickname_lower = nickname.lower()
+    for blocked in blocked_domains:
+        if blocked in nickname_lower:
+            return True
+    return False
+
+
+def _is_nickname_in_lru_cache(nickname_lower: str) -> bool:
+    """ตรวจว่าชื่อเล่นนี้เคยผ่านการตรวจแล้วและอยู่ใน LRU Cache หรือไม่."""
+    return nickname_lower in _NICKNAME_LRU_CACHE
+
+
+def _add_nickname_to_lru_cache(nickname_lower: str) -> None:
+    """เพิ่มชื่อเล่นเข้า LRU Cache (บังคับขนาดไม่เกิน _NICKNAME_LRU_MAX)."""
+    _NICKNAME_LRU_CACHE[nickname_lower] = None
+    _NICKNAME_LRU_CACHE.move_to_end(nickname_lower)
+    while len(_NICKNAME_LRU_CACHE) > _NICKNAME_LRU_MAX:
+        _NICKNAME_LRU_CACHE.popitem(last=False)
+
+
+def _is_nickname_on_cooldown(user_id: int) -> bool:
+    """ตรวจว่าผู้ใช้นี้ติด cooldown การตรวจชื่อด้วย LLM หรือไม่."""
+    now = time.monotonic()
+    last_check = _NICKNAME_COOLDOWN.get(user_id, 0.0)
+    return (now - last_check) < NICKNAME_CHECK_COOLDOWN
+
+
+def _mark_nickname_checked(user_id: int) -> None:
+    """บันทึกเวลาที่ตรวจชื่อด้วย LLM ล่าสุดของผู้ใช้."""
+    _NICKNAME_COOLDOWN[user_id] = time.monotonic()
+
+
+def _is_nickname_just_changed(user_id: int) -> bool:
+    """ตรวจว่าชื่อนี้เพิ่งถูกบอทสั่งเปลี่ยนไปเมื่อสักครู่หรือไม่ (กันลูปไม่รู้จบ)."""
+    now = time.monotonic()
+    changed_at = _NICKNAME_JUST_CHANGED.get(user_id, 0.0)
+    if (now - changed_at) < _NICKNAME_JUST_CHANGED_TTL:
+        return True
+    _NICKNAME_JUST_CHANGED.pop(user_id, None)
+    return False
+
+
+def _mark_nickname_just_changed(user_id: int) -> None:
+    """บันทึกว่าบอทเพิ่งสั่งเปลี่ยนชื่อผู้ใช้นี้ไป."""
+    _NICKNAME_JUST_CHANGED[user_id] = time.monotonic()
+
+
+async def _check_nickname_with_llm(nickname: str, guild_id: int) -> bool:
+    """ด่านสอง: ส่งชื่อเล่นให้ TypeSafe AI ประเมินความสุภาพ (ค่า API > 0).
+
+    คืนค่า True ถ้าชื่อไม่สุภาพ (ควรถูกรีเซ็ต), False ถ้าปลอดภัย.
+    """
+    from typesafe import Choice
+
+    try:
+        state_summary = (
+            f"=== NICKNAME GUARD EVALUATION ===\\n"
+            f"Guild ID: {guild_id}\\n"
+            f"Nickname to evaluate: {nickname}\\n\\n"
+            f"ประเมินว่าชื่อเล่นนี้มีคำหยาบ คำด่า หรือลิงก์เว็บพนันหรือไม่"
+        )
+
+        questions = [
+            Choice(
+                id="politeness_classification",
+                options=["POLITE", "IMPOLITE", "SEVERE_TOXIC"],
+                description=(
+                    "Classify if this nickname is polite, impolite/rude, or severe toxic. "
+                    "POLITE = normal, acceptable nickname. "
+                    "IMPOLITE = rude, mocking, or mildly offensive nickname. "
+                    "SEVERE_TOXIC = strong profanity, hate speech, or explicit threat."
+                ),
+            )
+        ]
+
+        response = await typesafe_client.evaluate(
+            state=state_summary,
+            questions=questions,
+            model=typesafe_client.model,
+        )
+
+        politeness_result = response.questions.get("politeness_classification")
+        if not politeness_result:
+            return False
+
+        choice = politeness_result.choice or "POLITE"
+        return choice in ("IMPOLITE", "SEVERE_TOXIC")
+    except Exception as exc:
+        logger.exception("LLM nickname check failed: %s", exc)
+        # Fail-open: allow nickname through on API error
+        return False
+
+
+async def _reset_nickname(member: discord.Member, reason: str) -> bool:
+    """สั่งเปลี่ยนชื่อเล่นเป็น NICKNAME_FALLBACK อย่างปลอดภัย (ดักจับทุก Exception)."""
+    try:
+        await member.edit(nick=NICKNAME_FALLBACK, reason=reason)
+        _mark_nickname_just_changed(member.id)
+        return True
+    except discord.Forbidden:
+        logger.warning(
+            "Nickname Guard: missing Manage Nicknames permission for user %s in guild %s",
+            member.id,
+            member.guild.id if member.guild else 0,
+        )
+    except discord.HTTPException as exc:
+        logger.warning(
+            "Nickname Guard: HTTP error changing nickname for user %s: %s",
+            member.id,
+            exc,
+        )
+    except Exception as exc:
+        logger.exception(
+            "Nickname Guard: unexpected error changing nickname for user %s: %s",
+            member.id,
+            exc,
+        )
+    return False
+
+
+async def _send_nickname_dm(member: discord.Member, nickname: str) -> None:
+    """ส่ง DM แจ้งสมาชิกว่าชื่อเล่นถูกรีเซ็ต."""
+    try:
+        await member.send(
+            f"⚠️ **ชื่อเล่นของคุณถูกรีเซ็ตในเซิร์ฟเวอร์ {member.guild.name}**\\n\\n"
+            f"ชื่อเล่นเดิม: `{nickname}`\\n"
+            f"ชื่อเล่นใหม่: `{NICKNAME_FALLBACK}`\\n\\n"
+            f"เหตุผล: ชื่อเล่นมีเนื้อหาที่ไม่เหมาะสมหรือมีลิงก์ต้องห้าม\\n"
+            f"หากคุณคิดว่าเกิดจากความผิดพลาด โปรดติดต่อผู้ดูแลระบบเซิร์ฟเวอร์",
+        )
+    except Exception:
+        pass  # DMs may be closed
+
+
+async def _post_nickname_mod_log(guild: discord.Guild, member: discord.Member, nickname: str) -> None:
+    """แจ้งรายงานสั้นๆ ในห้อง mod-log (ไม่บวกแต้มใบเหลืองข้อความแชท)."""
+    settings = await db_instance.get_guild_settings(guild.id)
+    mod_channel_id = settings.mod_log_channel_id
+    if not mod_channel_id:
+        return
+    mod_channel = guild.get_channel(mod_channel_id)
+    if not mod_channel or not isinstance(mod_channel, discord.TextChannel):
+        return
+    bot_member = guild.me
+    perms = mod_channel.permissions_for(bot_member)
+    if not (perms.view_channel and perms.send_messages):
+        return
+
+    alert_body = (
+        f"## 🏷️ Nickname Guard — ชื่อเล่นถูกรีเซ็ต\\n"
+        f"• **User**: {member.mention} (`{member.id}`)\\n"
+        f"• **Channel**: {guild.name}\\n"
+        f"• **ชื่อเล่นเดิม**: `{nickname}`\\n"
+        f"• **ชื่อเล่นใหม่**: `{NICKNAME_FALLBACK}`\\n"
+        f"• **สาเหตุ**: ชื่อเล่นมีเนื้อหาไม่เหมาะสมหรือมีลิงก์ต้องห้าม\\n\\n"
+        f"*ไม่มีการบวกแต้มใบเหลืองข้อความแชทสำหรับการเปลี่ยนชื่อเล่นนี้*"
+    )
+    from container import create_container, create_container_view
+
+    container = create_container(
+        body=alert_body,
+        accent_color=0xFEE75C,
+        footer_text=f"Nickname Guard • Guild: {guild.name}",
+    )
+    try:
+        await mod_channel.send(view=create_container_view(container))
+    except Exception as exc:
+        logger.warning("Could not send nickname guard alert to mod-log: %s", exc)
+
+
+async def _process_nickname_guard(member: discord.Member, nickname: str, is_join: bool = False) -> None:
+    """ประมวลผล Nickname Guard สำหรับสมาชิกคนหนึ่ง."""
+    if not NICKNAME_GUARD_ENABLED:
+        return
+
+    guild = member.guild
+    if not guild:
+        return
+
+    # Skip bots
+    if member.bot:
+        return
+
+    # Skip administrators
+    if member.guild_permissions.administrator:
+        return
+
+    # Skip if already the fallback name
+    if nickname == NICKNAME_FALLBACK:
+        return
+
+    # Skip if bot just changed this user's nickname recently (prevent infinite loop)
+    if _is_nickname_just_changed(member.id):
+        return
+
+    nickname_lower = nickname.lower().strip()
+    if not nickname_lower:
+        return
+
+    # Step 1 (0 API): Local URL Guard check
+    if _is_nickname_locally_blocked(nickname, guild.id):
+        logger.info(
+            "Nickname Guard: blocking nickname '%s' for user %s (Local URL Guard match)",
+            nickname,
+            member.id,
+        )
+        if await _reset_nickname(member, "Nickname Guard: blocked domain or invite link in nickname"):
+            await _send_nickname_dm(member, nickname)
+            await _post_nickname_mod_log(guild, member, nickname)
+        return
+
+    # Step 2: Check LRU cache
+    if _is_nickname_in_lru_cache(nickname_lower):
+        return  # Already checked and passed
+
+    # Check cooldown
+    if _is_nickname_on_cooldown(member.id):
+        return  # On cooldown, skip LLM check (fail-open)
+
+    # Call LLM for politeness check
+    is_impolite = await _check_nickname_with_llm(nickname, guild.id)
+    _mark_nickname_checked(member.id)
+
+    if is_impolite:
+        logger.info(
+            "Nickname Guard: blocking nickname '%s' for user %s (LLM impolite)",
+            nickname,
+            member.id,
+        )
+        if await _reset_nickname(member, "Nickname Guard: impolite nickname"):
+            await _send_nickname_dm(member, nickname)
+            await _post_nickname_mod_log(guild, member, nickname)
+    else:
+        # Add to LRU cache (passed)
+        _add_nickname_to_lru_cache(nickname_lower)
+
+
+
+
+# ---------------------------------------------------------------------------
 # on_message_edit dedup / debounce / rate-limit state
 # ---------------------------------------------------------------------------
 # Dedup set: message IDs already moderated via on_message_edit
@@ -182,6 +464,21 @@ _edit_check_guard = asyncio.Lock()
 EDIT_CHECK_RATE_LIMIT = 3
 EDIT_CHECK_RATE_WINDOW = 30.0
 EDIT_DEBOUNCE_SECONDS = 1.0
+
+
+# ---------------------------------------------------------------------------
+# Nickname Guard state (Phase 4)
+# ---------------------------------------------------------------------------
+# LRU cache of nicknames that passed moderation (max 256 entries, key = nickname lowercased)
+_NICKNAME_LRU_CACHE: "OrderedDict[str, None]" = OrderedDict()
+_NICKNAME_LRU_MAX = 256
+
+# Per-user cooldown tracker for LLM nickname checks (key = user_id, value = last check timestamp)
+_NICKNAME_COOLDOWN: "dict[int, float]" = {}
+
+# Track nicknames recently changed by the bot to avoid re-checking (key = user_id, value = timestamp)
+_NICKNAME_JUST_CHANGED: "dict[int, float]" = {}
+_NICKNAME_JUST_CHANGED_TTL = 10.0  # seconds
 
 
 async def _get_edit_lock(message_id: int) -> asyncio.Lock:
@@ -354,6 +651,18 @@ async def on_message_edit(before: discord.Message, after: discord.Message) -> No
         await moderator.handle_message(after)
     except Exception as exc:
         logger.exception("Unexpected error in on_message_edit handler: %s", exc)
+
+@bot.event
+async def on_member_join(member: discord.Member) -> None:
+    """ตรวจสอบชื่อเล่นเมื่อสมาชิกใหม่เข้าร่วมเซิร์ฟเวอร์."""
+    await _process_nickname_guard(member, member.display_name or member.name, is_join=True)
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member) -> None:
+    """ตรวจสอบชื่อเล่นเมื่อสมาชิกเปลี่ยนชื่อเล่น (เฉพาะเมื่อชื่อเปลี่ยนจริง)."""
+    if before.display_name == after.display_name:
+        return
+    await _process_nickname_guard(after, after.display_name or after.name, is_join=False)
 
 
 # ---------------------------------------------------------------------------
@@ -673,6 +982,255 @@ async def mod_config(interaction: discord.Interaction) -> None:
     )
 
     await interaction.response.send_message(view=create_container_view(container), ephemeral=True)
+
+
+@bot.tree.command(name="warnings", description="ดูจำนวนความผิดที่มีผลอยู่ของสมาชิก")
+@app_commands.describe(member="สมาชิกที่ต้องการดูประวัติความผิด")
+@app_commands.checks.has_permissions(administrator=True)
+async def warnings_cmd(interaction: discord.Interaction, member: discord.Member) -> None:
+    """แสดงจำนวนความผิดที่มีผลอยู่ (ACTIVE) ของสมาชิก."""
+    if not interaction.guild:
+        return
+
+    offenses = await db_instance.get_user_offenses(interaction.guild.id, member.id, limit=10)
+    active_offenses = [o for o in offenses if o["status"] == "ACTIVE"]
+
+    if not active_offenses:
+        await interaction.response.send_message(
+            f"✅ {member.mention} ไม่มีความผิดที่มีผลอยู่ในเซิร์ฟเวอร์นี้.",
+            ephemeral=True,
+        )
+        return
+
+    body = [
+        f"## ⚠️ ความผิดที่มีผลอยู่ — {member.display_name}",
+        f"**สมาชิก**: {member.mention} (`{member.id}`)",
+        f"**จำนวนความผิดที่มีผลอยู่**: `{len(active_offenses)}`\n",
+    ]
+
+    for off in active_offenses[:5]:
+        created_str = off["created_at"]
+        clean_msg = off["message_content"].replace("```", "")[:100]
+        body.append(
+            f"• **Offense #{off['id']}** [{off['action_taken']}]\\n"
+            f"  • **ช่อง**: <#{off['channel_id']}> | **วันที่**: `{created_str}`\\n"
+            f"  • **การจำแนก**: `{off['classification']}` (Conf: `{off['confidence']:.1%}`)\\n"
+            f"  • **เนื้อหา**: ```{clean_msg}```\\n"
+        )
+
+    if len(active_offenses) > 5:
+        body.append(f"• และอีก `{len(active_offenses) - 5}` ความผิด...")
+
+    await interaction.response.send_message("\n".join(body), ephemeral=True)
+
+
+@bot.tree.command(name="clear-warnings", description="ล้างความผิดทั้งหมดของสมาชิก")
+@app_commands.describe(member="สมาชิกที่ต้องการล้างความผิด")
+@app_commands.checks.has_permissions(administrator=True)
+async def clear_warnings_cmd(interaction: discord.Interaction, member: discord.Member) -> None:
+    """ล้างความผิด ACTIVE ทั้งหมดของสมาชิกและปลด timeout."""
+    if not interaction.guild:
+        return
+
+    offenses = await db_instance.get_user_offenses(interaction.guild.id, member.id, limit=50)
+    active_offenses = [o for o in offenses if o["status"] == "ACTIVE"]
+
+    if not active_offenses:
+        await interaction.response.send_message(
+            f"ℹ️ {member.mention} ไม่มีความผิดที่มีผลอยู่ให้ล้าง.",
+            ephemeral=True,
+        )
+        return
+
+    # Lift timeout if active
+    if member.is_timed_out():
+        try:
+            await member.timeout(None, reason=f"ล้างความผิดโดย {interaction.user}")
+        except Exception as exc:
+            logger.warning("Could not lift timeout for %s: %s", member.id, exc)
+
+    # Mark all active offenses as CLEARED
+    cleared_count = 0
+    async with aiosqlite.connect(db_instance.db_path) as db:
+        for off in active_offenses:
+            await db.execute(
+                "UPDATE user_offenses SET status = 'CLEARED' WHERE id = ? AND status = 'ACTIVE';",
+                (off["id"],),
+            )
+            cleared_count += 1
+        await db.commit()
+
+    await interaction.response.send_message(
+        f"✅ ล้างความผิด `{cleared_count}` รายการสำหรับ {member.mention} เรียบร้อยแล้ว\\n"
+        f"• ปลด timeout (ถ้ามี)\\n"
+        f"• เปลี่ยนสถานะความผิดทั้งหมดเป็น CLEARED.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="ignore-channel", description="เพิ่ม/ลบ/ดูรายการห้องยกเว้นการตรวจสอบ")
+@app_commands.describe(action="การดำเนินการ: add/remove/list", channel="ห้องที่ต้องการเพิ่มหรือลบ (สำหรับ add/remove)")
+@app_commands.checks.has_permissions(administrator=True)
+async def ignore_channel_cmd(
+    interaction: discord.Interaction,
+    action: str,
+    channel: Optional[discord.TextChannel] = None,
+) -> None:
+    """จัดการรายการห้องยกเว้นการตรวจสอบ (เฉพาะแอดมิน)."""
+    if not interaction.guild:
+        return
+
+    action = action.lower().strip()
+    guild_id = interaction.guild.id
+
+    if action == "list":
+        channels = await db_instance.get_ignored_channels(guild_id)
+        env_channels = {
+            int(c.strip()) for c in _config.IGNORED_CHANNEL_IDS.split(",") if c.strip()
+        }
+        all_channels = env_channels | set(channels)
+
+        if not all_channels:
+            await interaction.response.send_message(
+                "ℹ️ ไม่มีห้องใดถูกตั้งให้ยกเว้นการตรวจสอบ.",
+                ephemeral=True,
+            )
+            return
+
+        channel_mentions = []
+        for ch_id in all_channels:
+            ch = interaction.guild.get_channel(ch_id)
+            if ch:
+                channel_mentions.append(f"• <#{ch_id}> ({ch.name})")
+            else:
+                channel_mentions.append(f"• <#{ch_id}> (ไม่พบห้อง)")
+
+        await interaction.response.send_message(
+            f"## 🚫 ห้องที่ยกเว้นการตรวจสอบ\\n\\n" + "\\n".join(channel_mentions),
+            ephemeral=True,
+        )
+        return
+
+    if action not in ("add", "remove"):
+        await interaction.response.send_message(
+            "❌ การดำเนินการต้องเป็น add, remove หรือ list",
+            ephemeral=True,
+        )
+        return
+
+    if channel is None:
+        await interaction.response.send_message(
+            "❌ กรุณาระบุห้องสำหรับการดำเนินการนี้",
+            ephemeral=True,
+        )
+        return
+
+    if action == "add":
+        success = await db_instance.add_ignored_channel(guild_id, channel.id)
+        if success:
+            await reload_db_channel_config(guild_id)
+            await interaction.response.send_message(
+                f"✅ เพิ่มห้อง {channel.mention} ใส่ในรายการยกเว้นการตรวจสอบแล้ว.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"ℹ️ ห้อง {channel.mention} อยู่ในรายการยกเว้นแล้ว.",
+                ephemeral=True,
+            )
+    elif action == "remove":
+        success = await db_instance.remove_ignored_channel(guild_id, channel.id)
+        if success:
+            await reload_db_channel_config(guild_id)
+            await interaction.response.send_message(
+                f"✅ ลบห้อง {channel.mention} ออกจากรายการยกเว้นการตรวจสอบแล้ว.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"ℹ️ ห้อง {channel.mention} ไม่อยู่ในรายการยกเว้น.",
+                ephemeral=True,
+            )
+
+
+@bot.tree.command(name="block-domain", description="เพิ่ม/ลบ/ดูรายการโดเมนต้องห้าม")
+@app_commands.describe(action="การดำเนินการ: add/remove/list", domain="โดเมนที่ต้องการเพิ่มหรือลบ (สำหรับ add/remove)")
+@app_commands.checks.has_permissions(administrator=True)
+async def block_domain_cmd(
+    interaction: discord.Interaction,
+    action: str,
+    domain: Optional[str] = None,
+) -> None:
+    """จัดการรายการโดเมนต้องห้าม (เฉพาะแอดมิน)."""
+    if not interaction.guild:
+        return
+
+    action = action.lower().strip()
+    guild_id = interaction.guild.id
+
+    if action == "list":
+        db_domains = await db_instance.get_blocked_domains(guild_id)
+        env_domains = {
+            d.strip().lower() for d in _config.BLOCKED_DOMAINS.split(",") if d.strip()
+        }
+        all_domains = env_domains | set(db_domains)
+
+        if not all_domains:
+            await interaction.response.send_message(
+                "ℹ️ ไม่มีโดเมนใดถูกตั้งให้เป็นโดเมนต้องห้าม.",
+                ephemeral=True,
+            )
+            return
+
+        domain_list = "\\n".join(f"• `{d}`" for d in sorted(all_domains))
+        await interaction.response.send_message(
+            f"## 🚫 โดเมนต้องห้าม\\n\\n{domain_list}",
+            ephemeral=True,
+        )
+        return
+
+    if action not in ("add", "remove"):
+        await interaction.response.send_message(
+            "❌ การดำเนินการต้องเป็น add, remove หรือ list",
+            ephemeral=True,
+        )
+        return
+
+    if not domain:
+        await interaction.response.send_message(
+            "❌ กรุณาระบุโดเมนสำหรับการดำเนินการนี้",
+            ephemeral=True,
+        )
+        return
+
+    domain = domain.strip().lower()
+
+    if action == "add":
+        success = await db_instance.add_blocked_domain(guild_id, domain)
+        if success:
+            await reload_db_channel_config(guild_id)
+            await interaction.response.send_message(
+                f"✅ เพิ่มโดเมน `{domain}` ใส่ในรายการต้องห้ามแล้ว.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"ℹ️ โดเมน `{domain}` อยู่ในรายการต้องห้ามแล้ว.",
+                ephemeral=True,
+            )
+    elif action == "remove":
+        success = await db_instance.remove_blocked_domain(guild_id, domain)
+        if success:
+            await reload_db_channel_config(guild_id)
+            await interaction.response.send_message(
+                f"✅ ลบโดเมน `{domain}` ออกจากรายการต้องห้ามแล้ว.",
+                ephemeral=True,
+            )
+        else:
+            await interaction.response.send_message(
+                f"ℹ️ โดเมน `{domain}` ไม่อยู่ในรายการต้องห้าม.",
+                ephemeral=True,
+            )
 
 
 @bot.tree.command(

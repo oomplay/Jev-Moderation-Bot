@@ -25,6 +25,8 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | **Video Moderation (Phase 2)** | Disk-streaming video analysis — downloads in 64 KB chunks, sequential single-frame NSFW+OCR with Semaphore(1), zero large-file RAM usage |
 | **Sticker Moderation (Phase 2)** | Sticker image scanning via normal image pipeline, Lottie (.json) stickers safely skipped, sticker names injected into AI context |
 | **Offense Decay & Appeal (Phase 3)** | Automatic offense expiration after N days of good behavior; persistent DM appeal system with DynamicItem buttons (RAM = 0 KB) that works across bot restarts |
+| **Admin Slash Commands (Phase 4)** | `/warnings`, `/clear-warnings`, `/ignore-channel`, `/block-domain` for live server configuration without restart |
+| **Nickname Guard (Phase 4)** | Checks nicknames on join/update using Local URL Guard + LRU cache + LLM politeness check; auto-resets to fallback name |
 
 ---
 
@@ -293,6 +295,9 @@ FLOOD_BURST_COOLDOWN_SECONDS=10
 OFFENSE_DECAY_DAYS=14
 APPEAL_ENABLED=true
 APPEAL_COOLDOWN_SECONDS=300
+NICKNAME_GUARD_ENABLED=true
+NICKNAME_FALLBACK=สมาชิก
+NICKNAME_CHECK_COOLDOWN=60
 ```
 
 ### Video Moderation (Phase 2) — Ultra-Low-RAM Disk-Streaming
@@ -379,6 +384,35 @@ Stickers attached to messages are processed as follows:
 5. หากปฏิเสธ → เปลี่ยนสถานะเป็น `rejected`, ส่ง DM แจ้งผลให้สมาชิก
 
 ทุกปุ่มลงทะเบียนผ่าน `bot.add_dynamic_item()` ใน `setup_hook()` ทำกันทำงานข้ามการรีสตาร์ทบอทบน Pterodactyl
+
+### Nickname Guard (Phase 4) — ตรวจชื่อเล่นสมาชิก
+
+เมื่อ `NICKNAME_GUARD_ENABLED = true` บอทจะตรวจสอบชื่อเล่นของสมาชิกเมื่อเข้าร่วมเซิร์ฟเวอร์ (`on_member_join`) หรือเมื่อมีการเปลี่ยนชื่อเล่น (`on_member_update`) โดยมีหลักการทำงานดังนี้:
+
+**ขั้นตอนการตรวจสอบ:**
+1. **ข้ามทันที** หากเป็นบอท, แอดมิน, ชื่อเท่ากับ `NICKNAME_FALLBACK`, หรือเพิ่งถูกบอทเปลี่ยนชื่อไปเมื่อสักครู่ (กันลูปไม่รู้จบ)
+2. **ด่านแรก (0 API)**: ตรวจชื่อเล่นกับ Local URL Guard (บล็อกโดเมนต้องห้ามและลิงก์เชิญดิสคอร์ดในชื่อ) หากเจอให้รีเซ็ตชื่อทันทีโดยไม่ต้องเรียก LLM
+3. **ด่านสอง**: เช็ก LRU Cache ของชื่อที่ตรวจผ่านแล้ว (สูงสุด 256 รายการ) หากยังไม่เคยตรวจและไม่ติด Cooldown (`NICKNAME_CHECK_COOLDOWN` วินาทีต่อผู้ใช้) จึงส่งประเมินความสุภาพด้วย LLM
+4. **เมื่อพบว่าชื่อไม่สุภาพหรือมีลิงก์ต้องห้าม**: สั่ง `member.edit(nick=NICKNAME_FALLBACK, reason="Nickname Guard")` อย่างปลอดภัย (ดักจับ `discord.Forbidden` / `discord.HTTPException` เสมอ) พร้อมส่ง DM แจ้งสมาชิกและแจ้งรายงานในห้อง mod-log (ไม่บวกแต้มใบเหลืองข้อความแชท)
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `NICKNAME_GUARD_ENABLED` | `true` | เปิด/ปิดระบบตรวจสอบชื่อเล่น |
+| `NICKNAME_FALLBACK` | `สมาชิก` | ชื่อเล่นทดแทนเมื่อชื่อเดิมผิดกฎ |
+| `NICKNAME_CHECK_COOLDOWN` | `60` | ระยะเวลารอระหว่างการตรวจชื่อด้วย LLM (วินาที) |
+
+### Admin Slash Commands (Phase 4)
+
+คำสั่งสำหรับแอดมินเพื่อตั้งค่าระบบได้แบบเรียลไทม์โดยไม่ต้องรีสตาร์ทบอท ทุกคำสั่งล็อกสิทธิ์เฉพาะแอดมิน (`administrator=True`) และตอบแบบ ephemeral
+
+| คำสั่ง | คำอธิบาย |
+| :--- | :--- |
+| `/warnings member` | แสดงจำนวนความผิดที่มีผลอยู่ (ACTIVE) พร้อมประวัติเหตุผลล่าสุดของสมาชิก |
+| `/clear-warnings member` | ล้างความผิด ACTIVE ทั้งหมดของสมาชิกให้เป็น CLEARED พร้อมปลด timeout |
+| `/ignore-channel action:channel:` | เพิ่ม/ลบ/ดูรายการห้องยกเว้นการตรวจสอบ (มีผลทันที) |
+| `/block-domain action:domain:` | เพิ่ม/ลบ/ดูรายการโดเมนต้องห้าม (มีผลทันที) |
+
+การตั้งค่าจะถูกเก็บในฐานข้อมูล (แยกตาม `guild_id`) และผสานรวม (Union) กับค่าจาก `.env` (ห้ามลบหรือทับค่าจาก `.env`)
 
 ### Auto DB Retention Cleanup
 

@@ -134,6 +134,16 @@ FLOOD_BURST_COOLDOWN_SECONDS: int = int(os.environ.get("FLOOD_BURST_COOLDOWN_SEC
 OFFENSE_DECAY_DAYS: int = int(os.environ.get("OFFENSE_DECAY_DAYS", "14"))
 
 # ---------------------------------------------------------------------------
+# Nickname Guard (Phase 4) — ตรวจชื่อเล่นสมาชิกใหม่และชื่อที่เปลี่ยน
+# ---------------------------------------------------------------------------
+# เปิด/ปิดระบบตรวจสอบชื่อเล่น (default: true)
+NICKNAME_GUARD_ENABLED: bool = os.environ.get("NICKNAME_GUARD_ENABLED", "true").lower() == "true"
+# ชื่อเล่นทดแทนเมื่อชื่อเดิมผิดกฎและไม่สามารถคืนชื่อเดิมได้
+NICKNAME_FALLBACK: str = os.environ.get("NICKNAME_FALLBACK", "สมาชิก")
+# ระยะเวลารอระหว่างการตรวจชื่อด้วย LLM ไม่เกิน 1 ครั้งต่อ N วินาทีต่อผู้ใช้ (ประหยัดค่า API)
+NICKNAME_CHECK_COOLDOWN: int = int(os.environ.get("NICKNAME_CHECK_COOLDOWN", "60"))
+
+# ---------------------------------------------------------------------------
 # Appeal System — ระบบยื่นอุทธรณ์โทษผ่าน DM
 # ---------------------------------------------------------------------------
 # เปิด/ปิดระบบยื่นอุทธรณ์ (default: true)

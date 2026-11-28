@@ -112,6 +112,12 @@ _DISCORD_INVITE_RE = re.compile(
 # Rebuilt dynamically in _extract_blocked_url to allow runtime config changes
 _BLOCKED_DOMAIN_SET: set[str] = set()
 
+# Per-guild DB-backed ignored channels (union with .env IGNORED_CHANNEL_IDS)
+_DB_IGNORED_CHANNELS: "dict[int, set[int]]" = {}
+
+# Per-guild DB-backed blocked domains (union with .env BLOCKED_DOMAINS)
+_DB_BLOCKED_DOMAINS: "dict[int, set[str]]" = {}
+
 # Channel IDs whose messages are completely skipped from moderation
 _IGNORED_CHANNEL_SET: set[int] = set()
 
@@ -145,6 +151,34 @@ def _load_channel_config() -> None:
                 _INVITE_ALLOWED_CHANNEL_SET.add(int(raw))
             except ValueError:
                 logger.warning("Invalid channel ID in INVITE_ALLOWED_CHANNEL_IDS: %r", raw)
+
+
+async def load_db_ignored_channels(guild_id: int) -> None:
+    """โหลดรายการห้องยกเว้นจากฐานข้อมูลต่อท้ายชุดในหน่วยความจำ (Union กับค่าจาก .env)."""
+    try:
+        channels = await db_instance.get_ignored_channels(guild_id)
+        if channels:
+            _DB_IGNORED_CHANNELS.setdefault(guild_id, set()).update(channels)
+    except Exception as exc:
+        logger.warning("Failed to load DB ignored channels for guild %s: %s", guild_id, exc)
+
+
+async def load_db_blocked_domains(guild_id: int) -> None:
+    """โหลดรายการโดเมนต้องห้ามจากฐานข้อมูลต่อท้ายชุดในหน่วยความจำ (Union กับค่าจาก .env)."""
+    try:
+        domains = await db_instance.get_blocked_domains(guild_id)
+        if domains:
+            _DB_BLOCKED_DOMAINS.setdefault(guild_id, set()).update(domains)
+    except Exception as exc:
+        logger.warning("Failed to load DB blocked domains for guild %s: %s", guild_id, exc)
+
+
+async def reload_db_channel_config(guild_id: int) -> None:
+    """รีโหลดค่าจากฐานข้อมูลสำหรับเซิร์ฟเวอร์นี้ (ใช้หลังจากมีการเปลี่ยนแปลงผ่าน Slash Command)."""
+    _DB_IGNORED_CHANNELS.pop(guild_id, None)
+    _DB_BLOCKED_DOMAINS.pop(guild_id, None)
+    await load_db_ignored_channels(guild_id)
+    await load_db_blocked_domains(guild_id)
 
 
 # Load channel config at module import time
@@ -323,6 +357,11 @@ async def _extract_blocked_url(
     blocked_domains = {
         d.strip().lower() for d in _config.BLOCKED_DOMAINS.split(",") if d.strip()
     }
+
+    # Union with per-guild DB blocked domains
+    if guild is not None:
+        db_domains = _DB_BLOCKED_DOMAINS.get(guild.id, set())
+        blocked_domains = blocked_domains | db_domains
 
     # Determine effective channel ID
     effective_channel_id = channel_id if channel_id is not None else message.channel.id
@@ -1199,6 +1238,13 @@ class MessageModerator:
         parent_id = getattr(message.channel, "parent_id", None)
         if effective_channel_id in _IGNORED_CHANNEL_SET or (
             parent_id is not None and parent_id in _IGNORED_CHANNEL_SET
+        ) or (
+            guild is not None
+            and effective_channel_id in _DB_IGNORED_CHANNELS.get(guild.id, set())
+        ) or (
+            guild is not None
+            and parent_id is not None
+            and parent_id in _DB_IGNORED_CHANNELS.get(guild.id, set())
         ):
             logger.debug(
                 "Skip moderation — channel %s (parent=%s) is in IGNORED_CHANNEL_IDS",

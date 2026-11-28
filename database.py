@@ -155,6 +155,40 @@ class Database:
                 ON moderation_appeals (case_id);
                 """
             )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS guild_ignored_channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(guild_id, channel_id)
+                );
+                """
+            )
+            await db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_guild_ignored_channels_guild
+                ON guild_ignored_channels (guild_id);
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS guild_blocked_domains (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    domain TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(guild_id, domain)
+                );
+                """
+            )
+            await db.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_guild_blocked_domains_guild
+                ON guild_blocked_domains (guild_id);
+                """
+            )
             await db.commit()
 
     async def get_guild_settings(self, guild_id: int) -> GuildSettings:
@@ -431,6 +465,100 @@ class Database:
             deleted = cursor.rowcount or 0
             await db.commit()
             return deleted
+
+    # ---------------------------------------------------------------------------
+    # Per-Guild Ignored Channels (DB-backed, union with .env IGNORED_CHANNEL_IDS)
+    # ---------------------------------------------------------------------------
+
+    async def add_ignored_channel(self, guild_id: int, channel_id: int) -> bool:
+        """เพิ่มห้องเข้าในรายการยกเว้นการตรวจสอบของเซิร์ฟเวอร์นี้."""
+        async with aiosqlite.connect(self.db_path) as db:
+            try:
+                await db.execute(
+                    """
+                    INSERT INTO guild_ignored_channels (guild_id, channel_id)
+                    VALUES (?, ?);
+                    """,
+                    (guild_id, channel_id),
+                )
+                await db.commit()
+                return True
+            except aiosqlite.IntegrityError:
+                return False
+
+    async def remove_ignored_channel(self, guild_id: int, channel_id: int) -> bool:
+        """ลบห้องออกจากรายการยกเว้นการตรวจสอบของเซิร์ฟเวอร์นี้."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                DELETE FROM guild_ignored_channels
+                WHERE guild_id = ? AND channel_id = ?;
+                """,
+                (guild_id, channel_id),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def get_ignored_channels(self, guild_id: int) -> List[int]:
+        """คืนรายการ channel_id ทั้งหมดที่ถูกยกเว้นในเซิร์ฟเวอร์นี้."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                SELECT channel_id FROM guild_ignored_channels
+                WHERE guild_id = ?;
+                """,
+                (guild_id,),
+            )
+            rows = await cursor.fetchall()
+            return [row[0] for row in rows]
+
+    # ---------------------------------------------------------------------------
+    # Per-Guild Blocked Domains (DB-backed, union with .env BLOCKED_DOMAINS)
+    # ---------------------------------------------------------------------------
+
+    async def add_blocked_domain(self, guild_id: int, domain: str) -> bool:
+        """เพิ่มโดเมนเข้าในรายการต้องห้ามของเซิร์ฟเวอร์นี้."""
+        domain = domain.strip().lower()
+        async with aiosqlite.connect(self.db_path) as db:
+            try:
+                await db.execute(
+                    """
+                    INSERT INTO guild_blocked_domains (guild_id, domain)
+                    VALUES (?, ?);
+                    """,
+                    (guild_id, domain),
+                )
+                await db.commit()
+                return True
+            except aiosqlite.IntegrityError:
+                return False
+
+    async def remove_blocked_domain(self, guild_id: int, domain: str) -> bool:
+        """ลบโดเมนออกจากรายการต้องห้ามของเซิร์ฟเวอร์นี้."""
+        domain = domain.strip().lower()
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                DELETE FROM guild_blocked_domains
+                WHERE guild_id = ? AND domain = ?;
+                """,
+                (guild_id, domain),
+            )
+            await db.commit()
+            return cursor.rowcount > 0
+
+    async def get_blocked_domains(self, guild_id: int) -> List[str]:
+        """คืนรายการ domain ทั้งหมดที่ถูกต้องห้ามในเซิร์ฟเวอร์นี้."""
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                SELECT domain FROM guild_blocked_domains
+                WHERE guild_id = ?;
+                """,
+                (guild_id,),
+            )
+            rows = await cursor.fetchall()
+            return [row[0] for row in rows]
 
     async def get_user_offenses(
         self, guild_id: int, user_id: int, limit: int = 10

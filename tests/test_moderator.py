@@ -2295,3 +2295,139 @@ async def test_appeal_approve_reduces_offense_and_removes_timeout(db: Database):
         assert appeal["status"] == "approved"
     finally:
         config.APPEAL_ENABLED = orig_appeal
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Guild Ignored Channels & Blocked Domains (DB-backed)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_db_ignored_channels_add_remove_list(db: Database):
+    """ทดสอบการเพิ่ม/ลบ/ดูรายการห้องยกเว้นจากฐานข้อมูล."""
+    guild_id = 100
+    channel_id = 555
+
+    success = await db.add_ignored_channel(guild_id, channel_id)
+    assert success is True
+
+    success = await db.add_ignored_channel(guild_id, channel_id)
+    assert success is False
+
+    channels = await db.get_ignored_channels(guild_id)
+    assert channel_id in channels
+
+    success = await db.remove_ignored_channel(guild_id, channel_id)
+    assert success is True
+
+    success = await db.remove_ignored_channel(guild_id, channel_id)
+    assert success is False
+
+    channels = await db.get_ignored_channels(guild_id)
+    assert channel_id not in channels
+
+
+@pytest.mark.asyncio
+async def test_db_blocked_domains_add_remove_list(db: Database):
+    """ทดสอบการเพิ่ม/ลบ/ดูรายการโดเมนต้องห้ามจากฐานข้อมูล."""
+    guild_id = 100
+    domain = "scam-site.com"
+
+    success = await db.add_blocked_domain(guild_id, domain)
+    assert success is True
+
+    success = await db.add_blocked_domain(guild_id, domain)
+    assert success is False
+
+    domains = await db.get_blocked_domains(guild_id)
+    assert domain in domains
+
+    success = await db.remove_blocked_domain(guild_id, domain)
+    assert success is True
+
+    success = await db.remove_blocked_domain(guild_id, domain)
+    assert success is False
+
+    domains = await db.get_blocked_domains(guild_id)
+    assert domain not in domains
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Nickname Guard Tests
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_nickname_guard_locally_blocked_domain():
+    """ทดสอบด่านแรก: ชื่อเล่นที่มีโดเมนต้องห้ามถูกบล็อกโดยไม่ต้องเรียก LLM."""
+    from main import _is_nickname_locally_blocked
+
+    import moderator
+    moderator._BLOCKED_DOMAIN_SET = {"scam-site.com", "gambling.net"}
+    moderator._DB_BLOCKED_DOMAINS = {}
+
+    assert _is_nickname_locally_blocked("ดูหนังที่ scam-site.com", 100) is True
+    assert _is_nickname_locally_blocked("เข้าที่ gambling.net", 100) is True
+    assert _is_nickname_locally_blocked("ชื่อปกติทั่วไป", 100) is False
+    assert _is_nickname_locally_blocked("ดูที่ google.com", 100) is False
+    assert _is_nickname_locally_blocked("ไปที่ evil.scam-site.com", 100) is True
+
+    moderator._DB_BLOCKED_DOMAINS = {100: {"db-only-domain.com"}}
+    assert _is_nickname_locally_blocked("ดูที่ db-only-domain.com", 100) is True
+    assert _is_nickname_locally_blocked("ดูที่ db-only-domain.com", 999) is False
+
+
+@pytest.mark.asyncio
+async def test_nickname_lru_cache():
+    """ทดสอบ LRU Cache ของชื่อเล่นที่ตรวจแล้ว."""
+    from main import _NICKNAME_LRU_CACHE, _NICKNAME_LRU_MAX, _is_nickname_in_lru_cache, _add_nickname_to_lru_cache
+
+    _NICKNAME_LRU_CACHE.clear()
+
+    _add_nickname_to_lru_cache("good-user")
+    _add_nickname_to_lru_cache("another-user")
+
+    assert _is_nickname_in_lru_cache("good-user") is True
+    assert _is_nickname_in_lru_cache("another-user") is True
+    assert _is_nickname_in_lru_cache("unknown-user") is False
+
+    _NICKNAME_LRU_CACHE.clear()
+    for i in range(_NICKNAME_LRU_MAX + 5):
+        _add_nickname_to_lru_cache(f"user-{i}")
+
+    assert len(_NICKNAME_LRU_CACHE) <= _NICKNAME_LRU_MAX
+    assert _is_nickname_in_lru_cache("user-0") is False
+
+
+@pytest.mark.asyncio
+async def test_nickname_cooldown():
+    """ทดสอบ cooldown ของการตรวจชื่อด้วย LLM."""
+    from main import _NICKNAME_COOLDOWN, _is_nickname_on_cooldown, _mark_nickname_checked
+    import time
+
+    _NICKNAME_COOLDOWN.clear()
+    user_id = 12345
+
+    assert _is_nickname_on_cooldown(user_id) is False
+
+    _mark_nickname_checked(user_id)
+    assert _is_nickname_on_cooldown(user_id) is True
+
+    _NICKNAME_COOLDOWN[user_id] = time.monotonic() - 120
+    assert _is_nickname_on_cooldown(user_id) is False
+
+
+@pytest.mark.asyncio
+async def test_nickname_just_changed_prevention():
+    """ทดสอบกันลูปไม่รู้จบ: ชื่อที่เพิ่งถูกบอทเปลี่ยนไปไม่ควรตรวจซ้ำ."""
+    from main import _NICKNAME_JUST_CHANGED, _NICKNAME_JUST_CHANGED_TTL, _is_nickname_just_changed, _mark_nickname_just_changed
+    import time
+
+    _NICKNAME_JUST_CHANGED.clear()
+    user_id = 54321
+
+    assert _is_nickname_just_changed(user_id) is False
+
+    _mark_nickname_just_changed(user_id)
+    assert _is_nickname_just_changed(user_id) is True
+
+    _NICKNAME_JUST_CHANGED[user_id] = time.monotonic() - 15
+    assert _is_nickname_just_changed(user_id) is False
