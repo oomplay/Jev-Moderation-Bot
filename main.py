@@ -6,6 +6,21 @@ real-time on_message moderation pipeline.
 
 from __future__ import annotations
 
+# ---------------------------------------------------------------------------
+# บังคับจำกัดเธรดของทุกไลบรารีเชิงคณิตศาสตร์ก่อนโหลด cv2, numpy, onnxruntime
+# เพื่อป้องกัน CPU Thrashing บน Docker Container (os.cpu_count() อ่านคอร์ของโฮสต์หลัก)
+# ---------------------------------------------------------------------------
+import os as _os_env
+
+for _k, _v in {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}.items():
+    _os_env.environ.setdefault(_k, _v)
+
 import asyncio
 import aiosqlite
 import csv
@@ -752,15 +767,33 @@ def get_ram_usage_mb() -> float:
         return 0.0
 
 
+# ---------------------------------------------------------------------------
+# TTL cache for disk usage (30 วินาที) เพื่อไม่ต้องเดินสแกนดิสก์ซ้ำรัวๆ
+# ---------------------------------------------------------------------------
+_disk_usage_cache: dict[str, tuple[float, float]] = {}  # path -> (timestamp, gb)
+_DISK_USAGE_TTL = 30.0  # seconds
+
+
 async def get_disk_usage_gb() -> float:
     """คำนวณพื้นที่ดิสก์ที่โฟลเดอร์บอทใช้จริงเป็นหน่วย GB (os.scandir แบบไม่ตาม symlink,
     รันผ่าน asyncio.to_thread เพื่อไม่บล็อก event loop). จาก /home/container ถ้ามีจริงและอ่านได้
-    มิฉะนั้นจากโฟลเดอร์โปรเจกต์ปัจจุบัน."""
+    มิฉะนั้นจากโฟลเดอร์โปรเจกต์ปัจจุบัน.
+
+    ใช้ TTL Cache 30 วินาที — ถ้าผลลัพธ์ยังไม่หมดอายุจะคืนค่าจากแคชทันที
+    โดยไม่ต้องเดินสแกนดิสก์ซ้ำ.
+    """
+    import time as _time
+
+    target = "/home/container"
+    if not (os.path.exists(target) and os.access(target, os.R_OK)):
+        target = os.path.abspath(".")
+
+    now = _time.monotonic()
+    cached = _disk_usage_cache.get(target)
+    if cached is not None and (now - cached[0]) < _DISK_USAGE_TTL:
+        return cached[1]
 
     def _calc() -> float:
-        target = "/home/container"
-        if not (os.path.exists(target) and os.access(target, os.R_OK)):
-            target = os.path.abspath(".")
         total_bytes = 0
         try:
             for root, _dirs, files in os.walk(target, followlinks=False):
@@ -775,7 +808,9 @@ async def get_disk_usage_gb() -> float:
         return total_bytes / (1024 ** 3)  # bytes → GB
 
     try:
-        return await asyncio.to_thread(_calc)
+        gb = await asyncio.to_thread(_calc)
+        _disk_usage_cache[target] = (now, gb)
+        return gb
     except Exception:
         return 0.0
 
@@ -826,9 +861,10 @@ def get_uptime_str() -> str:
 @app_commands.checks.has_permissions(administrator=True)
 async def set_mod_log(interaction: discord.Interaction, channel: discord.TextChannel) -> None:
     """Configure the guild's mod-log channel after validating bot permissions."""
+    await interaction.response.defer(ephemeral=True)
     guild = interaction.guild
     if not guild or not guild.me:
-        await interaction.response.send_message("❌ Cannot resolve server information.", ephemeral=True)
+        await interaction.followup.send("❌ Cannot resolve server information.", ephemeral=True)
         return
 
     # Check bot permissions in that channel
@@ -843,7 +879,7 @@ async def set_mod_log(interaction: discord.Interaction, channel: discord.TextCha
 
     if missing:
         missing_str = ", ".join(missing)
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"❌ The bot is missing required permissions in {channel.mention}: **{missing_str}**.\n"
             f"Please grant these permissions in channel settings and try again.",
             ephemeral=True,
@@ -851,7 +887,7 @@ async def set_mod_log(interaction: discord.Interaction, channel: discord.TextCha
         return
 
     await db_instance.set_mod_log_channel(guild.id, channel.id)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"✅ Moderation alert channel successfully set to {channel.mention}.\n"
         f"Moderation alerts with interactive 1-click action buttons will now appear there.",
         ephemeral=True,
@@ -862,10 +898,12 @@ async def set_mod_log(interaction: discord.Interaction, channel: discord.TextCha
 @app_commands.checks.has_permissions(administrator=True)
 async def unset_mod_log(interaction: discord.Interaction) -> None:
     """Remove mod-log channel. Moderation continues writing to native Server Audit Logs."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
     await db_instance.set_mod_log_channel(interaction.guild.id, None)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         "✅ Mod-log channel has been unset.\n"
         "*(Note: Automated moderation actions will still be recorded in Discord's native Server Audit Log.)*",
         ephemeral=True,
@@ -882,19 +920,21 @@ async def set_timeouts(
     interaction: discord.Interaction, first_offense_mins: int, subsequent_offense_mins: int
 ) -> None:
     """Set custom timeout durations for infractions."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     if first_offense_mins <= 0 or subsequent_offense_mins <= 0:
-        await interaction.response.send_message("❌ Durations must be positive integers.", ephemeral=True)
+        await interaction.followup.send("❌ Durations must be positive integers.", ephemeral=True)
         return
 
     if first_offense_mins > 40320 or subsequent_offense_mins > 40320:  # Discord 28-day max timeout
-        await interaction.response.send_message("❌ Durations cannot exceed 40,320 minutes (28 days).", ephemeral=True)
+        await interaction.followup.send("❌ Durations cannot exceed 40,320 minutes (28 days).", ephemeral=True)
         return
 
     await db_instance.set_guild_timeouts(interaction.guild.id, first_offense_mins, subsequent_offense_mins)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"✅ Updated timeout durations for **{interaction.guild.name}**:\n"
         f"• **3rd Offense (First Timeout)**: `{first_offense_mins}` minutes\n"
         f"• **4th+ Offenses (Subsequent)**: `{subsequent_offense_mins}` minutes\n\n"
@@ -911,15 +951,17 @@ async def set_timeouts(
 @app_commands.checks.has_permissions(administrator=True)
 async def set_thresholds(interaction: discord.Interaction, tier1: float, tier2: float) -> None:
     """Adjust Tier 1 and Tier 2 confidence sensitivity."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     if not (0.0 < tier2 < tier1 <= 1.0):
-        await interaction.response.send_message("❌ Thresholds must satisfy: `0.0 < tier2 < tier1 <= 1.0`.", ephemeral=True)
+        await interaction.followup.send("❌ Thresholds must satisfy: `0.0 < tier2 < tier1 <= 1.0`.", ephemeral=True)
         return
 
     await db_instance.set_guild_thresholds(interaction.guild.id, tier1, tier2)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"✅ Updated moderation thresholds for **{interaction.guild.name}**:\n"
         f"• **Tier 1 (High Threat)**: `{tier1:.2f}`\n"
         f"• **Tier 2 (Medium Threat)**: `{tier2:.2f}`",
@@ -932,12 +974,14 @@ async def set_thresholds(interaction: discord.Interaction, tier1: float, tier2: 
 @app_commands.checks.has_permissions(moderate_members=True)
 async def user_offenses(interaction: discord.Interaction, user: discord.Member) -> None:
     """Display user offense history with timestamps, message snippets, and resolution status."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     offenses = await db_instance.get_user_offenses(interaction.guild.id, user.id, limit=10)
     if not offenses:
-        await interaction.response.send_message(f"✅ {user.mention} has no recorded moderation offenses in this server.", ephemeral=True)
+        await interaction.followup.send(f"✅ {user.mention} has no recorded moderation offenses in this server.", ephemeral=True)
         return
 
     active_count = sum(1 for o in offenses if o["status"] == "ACTIVE")
@@ -969,7 +1013,7 @@ async def user_offenses(interaction: discord.Interaction, user: discord.Member) 
         footer_text=f"Server: {interaction.guild.name} • Offenses Record",
     )
 
-    await interaction.response.send_message(view=create_container_view(container), ephemeral=True)
+    await interaction.followup.send(view=create_container_view(container), ephemeral=True)
 
 
 @bot.tree.command(name="pardon", description="Manually lift timeout and pardon a member's latest infraction.")
@@ -977,14 +1021,16 @@ async def user_offenses(interaction: discord.Interaction, user: discord.Member) 
 @app_commands.checks.has_permissions(administrator=True)
 async def pardon_user(interaction: discord.Interaction, user: discord.Member) -> None:
     """Manually pardon a user and store feedback in Jev AI memory."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     offenses = await db_instance.get_user_offenses(interaction.guild.id, user.id, limit=5)
     active_offenses = [o for o in offenses if o["status"] == "ACTIVE"]
 
     if not active_offenses:
-        await interaction.response.send_message(f"ℹ️ {user.mention} does not have any active infractions to pardon.", ephemeral=True)
+        await interaction.followup.send(f"ℹ️ {user.mention} does not have any active infractions to pardon.", ephemeral=True)
         return
 
     latest = active_offenses[0]
@@ -997,7 +1043,7 @@ async def pardon_user(interaction: discord.Interaction, user: discord.Member) ->
             logger.warning("Could not lift timeout for %s: %s", user.id, exc)
 
     await db_instance.pardon_offense(latest["id"], interaction.user.id, notes="Manually pardoned via /pardon slash command")
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"✅ **Pardoned Offense #{latest['id']} for {user.mention}.**\n"
         f"• Timeout lifted (if active).\n"
         f"• Infraction record marked as PARDONED.\n"
@@ -1013,12 +1059,14 @@ async def export_feedback(
     interaction: discord.Interaction, file_format: Literal["json", "csv"] = "json"
 ) -> None:
     """Export feedback records for evaluating and refining TypeSafe AI System One decision prompts."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     records = await db_instance.get_feedback_records(interaction.guild.id, limit=500)
     if not records:
-        await interaction.response.send_message("ℹ️ No feedback records found for this server.", ephemeral=True)
+        await interaction.followup.send("ℹ️ No feedback records found for this server.", ephemeral=True)
         return
 
     if file_format == "json":
@@ -1035,7 +1083,7 @@ async def export_feedback(
 
     file_bytes.seek(0)
     discord_file = discord.File(fp=file_bytes, filename=filename)
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"📁 Exported **{len(records)}** feedback record(s) for TypeSafe AI evaluation.",
         file=discord_file,
         ephemeral=True,
@@ -1046,7 +1094,9 @@ async def export_feedback(
 @app_commands.checks.has_permissions(administrator=True)
 async def mod_config(interaction: discord.Interaction) -> None:
     """View current guild settings and active false flag memory."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     settings = await db_instance.get_guild_settings(interaction.guild.id)
@@ -1074,7 +1124,7 @@ async def mod_config(interaction: discord.Interaction) -> None:
         footer_text=f"Guild ID: {interaction.guild.id} • TypeSafe Configuration",
     )
 
-    await interaction.response.send_message(view=create_container_view(container), ephemeral=True)
+    await interaction.followup.send(view=create_container_view(container), ephemeral=True)
 
 
 @bot.tree.command(name="warnings", description="ดูจำนวนความผิดที่มีผลอยู่ของสมาชิก")
@@ -1082,14 +1132,16 @@ async def mod_config(interaction: discord.Interaction) -> None:
 @app_commands.checks.has_permissions(administrator=True)
 async def warnings_cmd(interaction: discord.Interaction, member: discord.Member) -> None:
     """แสดงจำนวนความผิดที่มีผลอยู่ (ACTIVE) ของสมาชิก."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     offenses = await db_instance.get_user_offenses(interaction.guild.id, member.id, limit=10)
     active_offenses = [o for o in offenses if o["status"] == "ACTIVE"]
 
     if not active_offenses:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"✅ {member.mention} ไม่มีความผิดที่มีผลอยู่ในเซิร์ฟเวอร์นี้.",
             ephemeral=True,
         )
@@ -1114,7 +1166,7 @@ async def warnings_cmd(interaction: discord.Interaction, member: discord.Member)
     if len(active_offenses) > 5:
         body.append(f"• และอีก `{len(active_offenses) - 5}` ความผิด...")
 
-    await interaction.response.send_message("\n".join(body), ephemeral=True)
+    await interaction.followup.send("\n".join(body), ephemeral=True)
 
 
 @bot.tree.command(name="clear-warnings", description="ล้างความผิดทั้งหมดของสมาชิก")
@@ -1122,14 +1174,16 @@ async def warnings_cmd(interaction: discord.Interaction, member: discord.Member)
 @app_commands.checks.has_permissions(administrator=True)
 async def clear_warnings_cmd(interaction: discord.Interaction, member: discord.Member) -> None:
     """ล้างความผิด ACTIVE ทั้งหมดของสมาชิกและปลด timeout."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     offenses = await db_instance.get_user_offenses(interaction.guild.id, member.id, limit=50)
     active_offenses = [o for o in offenses if o["status"] == "ACTIVE"]
 
     if not active_offenses:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"ℹ️ {member.mention} ไม่มีความผิดที่มีผลอยู่ให้ล้าง.",
             ephemeral=True,
         )
@@ -1153,7 +1207,7 @@ async def clear_warnings_cmd(interaction: discord.Interaction, member: discord.M
             cleared_count += 1
         await db.commit()
 
-    await interaction.response.send_message(
+    await interaction.followup.send(
         f"✅ ล้างความผิด `{cleared_count}` รายการสำหรับ {member.mention} เรียบร้อยแล้ว\\n"
         f"• ปลด timeout (ถ้ามี)\\n"
         f"• เปลี่ยนสถานะความผิดทั้งหมดเป็น CLEARED.",
@@ -1170,7 +1224,9 @@ async def ignore_channel_cmd(
     channel: Optional[discord.TextChannel] = None,
 ) -> None:
     """จัดการรายการห้องยกเว้นการตรวจสอบ (เฉพาะแอดมิน)."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     action = action.lower().strip()
@@ -1184,7 +1240,7 @@ async def ignore_channel_cmd(
         all_channels = env_channels | set(channels)
 
         if not all_channels:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "ℹ️ ไม่มีห้องใดถูกตั้งให้ยกเว้นการตรวจสอบ.",
                 ephemeral=True,
             )
@@ -1198,21 +1254,21 @@ async def ignore_channel_cmd(
             else:
                 channel_mentions.append(f"• <#{ch_id}> (ไม่พบห้อง)")
 
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"## 🚫 ห้องที่ยกเว้นการตรวจสอบ\\n\\n" + "\\n".join(channel_mentions),
             ephemeral=True,
         )
         return
 
     if action not in ("add", "remove"):
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "❌ การดำเนินการต้องเป็น add, remove หรือ list",
             ephemeral=True,
         )
         return
 
     if channel is None:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "❌ กรุณาระบุห้องสำหรับการดำเนินการนี้",
             ephemeral=True,
         )
@@ -1222,12 +1278,12 @@ async def ignore_channel_cmd(
         success = await db_instance.add_ignored_channel(guild_id, channel.id)
         if success:
             await reload_db_channel_config(guild_id)
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ เพิ่มห้อง {channel.mention} ใส่ในรายการยกเว้นการตรวจสอบแล้ว.",
                 ephemeral=True,
             )
         else:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"ℹ️ ห้อง {channel.mention} อยู่ในรายการยกเว้นแล้ว.",
                 ephemeral=True,
             )
@@ -1235,12 +1291,12 @@ async def ignore_channel_cmd(
         success = await db_instance.remove_ignored_channel(guild_id, channel.id)
         if success:
             await reload_db_channel_config(guild_id)
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ ลบห้อง {channel.mention} ออกจากรายการยกเว้นการตรวจสอบแล้ว.",
                 ephemeral=True,
             )
         else:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"ℹ️ ห้อง {channel.mention} ไม่อยู่ในรายการยกเว้น.",
                 ephemeral=True,
             )
@@ -1255,7 +1311,9 @@ async def block_domain_cmd(
     domain: Optional[str] = None,
 ) -> None:
     """จัดการรายการโดเมนต้องห้าม (เฉพาะแอดมิน)."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     action = action.lower().strip()
@@ -1269,28 +1327,28 @@ async def block_domain_cmd(
         all_domains = env_domains | set(db_domains)
 
         if not all_domains:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 "ℹ️ ไม่มีโดเมนใดถูกตั้งให้เป็นโดเมนต้องห้าม.",
                 ephemeral=True,
             )
             return
 
         domain_list = "\\n".join(f"• `{d}`" for d in sorted(all_domains))
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"## 🚫 โดเมนต้องห้าม\\n\\n{domain_list}",
             ephemeral=True,
         )
         return
 
     if action not in ("add", "remove"):
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "❌ การดำเนินการต้องเป็น add, remove หรือ list",
             ephemeral=True,
         )
         return
 
     if not domain:
-        await interaction.response.send_message(
+        await interaction.followup.send(
             "❌ กรุณาระบุโดเมนสำหรับการดำเนินการนี้",
             ephemeral=True,
         )
@@ -1302,12 +1360,12 @@ async def block_domain_cmd(
         success = await db_instance.add_blocked_domain(guild_id, domain)
         if success:
             await reload_db_channel_config(guild_id)
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ เพิ่มโดเมน `{domain}` ใส่ในรายการต้องห้ามแล้ว.",
                 ephemeral=True,
             )
         else:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"ℹ️ โดเมน `{domain}` อยู่ในรายการต้องห้ามแล้ว.",
                 ephemeral=True,
             )
@@ -1315,12 +1373,12 @@ async def block_domain_cmd(
         success = await db_instance.remove_blocked_domain(guild_id, domain)
         if success:
             await reload_db_channel_config(guild_id)
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"✅ ลบโดเมน `{domain}` ออกจากรายการต้องห้ามแล้ว.",
                 ephemeral=True,
             )
         else:
-            await interaction.response.send_message(
+            await interaction.followup.send(
                 f"ℹ️ โดเมน `{domain}` ไม่อยู่ในรายการต้องห้าม.",
                 ephemeral=True,
             )
@@ -1343,12 +1401,11 @@ async def profile_user(
     channel: Optional[discord.TextChannel] = None,
 ) -> None:
     """Generate an AI behavioral profile for a member using local cache or targeted channel scrape."""
-    if not interaction.guild:
-        await interaction.response.send_message("❌ This command can only be used in a server.", ephemeral=True)
-        return
-
-    # Ephemeral deferral allows moderators to inspect privately without timing out
+    # Ephemeral deferral as the very first line — avoids 10062 Unknown Interaction
     await interaction.response.defer(ephemeral=True)
+    if not interaction.guild:
+        await interaction.followup.send("❌ This command can only be used in a server.", ephemeral=True)
+        return
 
     guild_id = interaction.guild.id
     settings = await db_instance.get_guild_settings(guild_id)
@@ -1446,11 +1503,10 @@ async def profile_user(
 @app_commands.checks.has_permissions(moderate_members=True)
 async def profile_user_context(interaction: discord.Interaction, user: discord.Member) -> None:
     """Right-click context menu shortcut to generate an AI profile for a member."""
-    if not interaction.guild:
-        await interaction.response.send_message("❌ This action can only be used in a server.", ephemeral=True)
-        return
-
     await interaction.response.defer(ephemeral=True)
+    if not interaction.guild:
+        await interaction.followup.send("❌ This action can only be used in a server.", ephemeral=True)
+        return
 
     guild_id = interaction.guild.id
     settings = await db_instance.get_guild_settings(guild_id)
@@ -1509,11 +1565,10 @@ async def profile_user_context(interaction: discord.Interaction, user: discord.M
 @app_commands.checks.has_permissions(administrator=True)
 async def update_command(interaction: discord.Interaction) -> None:
     """ตรวจสอบอัปเดตจาก GitHub และรีสตาร์ทบอทหากมีเวอร์ชันใหม่"""
-    if not interaction.guild:
-        await interaction.response.send_message("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
-        return
-
     await interaction.response.defer(ephemeral=True)
+    if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
+        return
 
     import hashlib
     import os
@@ -1574,8 +1629,9 @@ async def update_command(interaction: discord.Interaction) -> None:
 @app_commands.checks.has_permissions(moderate_members=True)
 async def help_command(interaction: discord.Interaction) -> None:
     """Show available bot commands and descriptions for staff."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
-        await interaction.response.send_message("This command can only be used in a server.", ephemeral=True)
+        await interaction.followup.send("This command can only be used in a server.", ephemeral=True)
         return
 
     body = (
@@ -1603,14 +1659,16 @@ async def help_command(interaction: discord.Interaction) -> None:
         footer_text="Jev Moderation Bot • Staff Reference Guide",
     )
 
-    await interaction.response.send_message(view=create_container_view(container), ephemeral=True)
+    await interaction.followup.send(view=create_container_view(container), ephemeral=True)
 
 
 @bot.tree.command(name="htop", description="ดูสถานะการใช้ทรัพยากรของบอท (RAM, Disk, Uptime, Ping)")
 @app_commands.checks.has_permissions(administrator=True)
 async def htop_cmd(interaction: discord.Interaction) -> None:
     """แสดงสถานะการใช้ทรัพยากรของบอท (RAM, Disk, Uptime, Ping) — เฉพาะแอดมิน."""
+    await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
         return
 
     ram_mb = get_ram_usage_mb()
@@ -1618,7 +1676,11 @@ async def htop_cmd(interaction: discord.Interaction) -> None:
     db_size_mb = get_db_size_mb()
     temp_count = count_temp_files()
     uptime_str = get_uptime_str()
-    ping_ms = round(bot.latency * 1000)
+    try:
+        _latency = float(bot.latency)
+        ping_ms = 0 if _latency != _latency else round(_latency * 1000)
+    except Exception:
+        ping_ms = 0
 
     embed = discord.Embed(
         title="🖥️ Bot Resource Status (htop)",
@@ -1639,7 +1701,7 @@ async def htop_cmd(interaction: discord.Interaction) -> None:
     embed.add_field(name="🏓 WebSocket Ping", value=f"`{ping_ms} ms`", inline=True)
     embed.set_footer(text=f"Jev Moderation Bot • {interaction.guild.name}")
 
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 @bot.tree.error
@@ -1647,14 +1709,33 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
     """Handle application command permission errors gracefully."""
     if isinstance(error, app_commands.MissingPermissions):
         perms = ", ".join(error.missing_permissions)
-        await interaction.response.send_message(
-            f"❌ You do not have the required permissions (`{perms}`) to use this command.",
-            ephemeral=True,
-        )
-    else:
-        logger.error("Command error in %s: %s", interaction.command.name if interaction.command else "unknown", error)
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    f"❌ You do not have the required permissions (`{perms}`) to use this command.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    f"❌ You do not have the required permissions (`{perms}`) to use this command.",
+                    ephemeral=True,
+                )
+        except (discord.NotFound, discord.HTTPException):
+            pass
+        return
+
+    logger.error("Command error in %s: %s", interaction.command.name if interaction.command else "unknown", error)
+    try:
         if not interaction.response.is_done():
-            await interaction.response.send_message(f"❌ An error occurred while executing the command: {error}", ephemeral=True)
+            await interaction.response.send_message(
+                f"❌ An error occurred while executing the command: {error}", ephemeral=True
+            )
+        else:
+            await interaction.followup.send(
+                f"❌ An error occurred while executing the command: {error}", ephemeral=True
+            )
+    except (discord.NotFound, discord.HTTPException):
+        pass
 
 
 def main() -> None:

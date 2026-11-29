@@ -2556,12 +2556,15 @@ async def test_htop_command_sends_embed_ephemeral(db: Database):
             # Directly test the htop command callback logic
             from main import htop_cmd
 
-            # Create a mock interaction
+            # Create a mock interaction (defer + followup pattern, avoids 10062)
             interaction = AsyncMock(spec=discord.Interaction)
             interaction.guild = AsyncMock(spec=discord.Guild)
             interaction.guild.id = guild_id
             interaction.guild.name = "Test Guild"
-            interaction.response.send_message = AsyncMock()
+            interaction.response.defer = AsyncMock()
+            interaction.response.is_done = MagicMock(return_value=False)
+            interaction.followup = AsyncMock()
+            interaction.followup.send = AsyncMock()
 
             # Mock bot latency before calling
             from unittest.mock import PropertyMock
@@ -2570,9 +2573,10 @@ async def test_htop_command_sends_embed_ephemeral(db: Database):
                 # Call the command callback
                 await htop_cmd.callback(interaction)
 
-            # Verify send_message was called with embed and ephemeral=True
-            interaction.response.send_message.assert_called_once()
-            call_kwargs = interaction.response.send_message.call_args[1]
+            # defer ถูกเรียกก่อนคำนวณ disk (เพื่อกัน 10062) และตอบผ่าน followup
+            interaction.response.defer.assert_called_once_with(ephemeral=True)
+            interaction.followup.send.assert_called_once()
+            call_kwargs = interaction.followup.send.call_args[1]
             assert call_kwargs.get("ephemeral") is True
             assert "embed" in call_kwargs
             embed = call_kwargs["embed"]

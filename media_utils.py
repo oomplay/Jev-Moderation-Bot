@@ -8,6 +8,21 @@ for the Text Moderation API.
 
 from __future__ import annotations
 
+# ---------------------------------------------------------------------------
+# บังคับจำกัดเธรดของทุกไลบรารีเชิงคณิตศาสตร์ก่อนโหลด cv2, numpy, onnxruntime
+# เพื่อป้องกัน CPU Thrashing บน Docker Container (os.cpu_count() อ่านคอร์ของโฮสต์หลัก)
+# ---------------------------------------------------------------------------
+import os as _os_env
+
+for _k, _v in {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}.items():
+    _os_env.environ.setdefault(_k, _v)
+
 import asyncio
 import hashlib
 import io
@@ -15,18 +30,22 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from pathlib import Path
 from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
+import cv2
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
 
-# cv2 is imported lazily inside process_video_on_disk to avoid heavy module load
+# บังคับให้ OpenCV ใช้เธรดเดียวเท่านั้น
+cv2.setNumThreads(1)
 
 from config import (
     ENABLE_NSFW_DETECTION,
@@ -58,6 +77,27 @@ OCR_CONFIDENCE_THRESHOLD = 0.25
 # OpenThai 2.2 LineEngine singleton (lazy initialization)
 _ocr_engine = None
 _ocr_engine_lock = asyncio.Lock()
+
+# ---------------------------------------------------------------------------
+# In-process OCR threading budget.
+#
+# IMPORTANT (Container fix): OpenThai 2.2's `LineEngine` spawns a pool of
+# worker PROCESSES (ProcessPoolExecutor + mp spawn context) internally. On a
+# Pterodactyl Docker container that re-imports the whole app in each child
+# (spawning again the discord clients -> "PyNaCl is not installed" spam) and
+# doubles RAM usage, and the children each read os.cpu_count() = host cores,
+# so ONNX/OpenCV fan out and OCR takes 20-37 s then times out.
+#
+# The fix: load `LineOCR` (the in-process core, no subprocesses) and drive it
+# from a single worker thread via a ThreadPoolExecutor(max_workers=1). ONNX
+# Runtime releases the GIL during C++ inference, so OCR CPU work runs off the
+# asyncio event loop without blocking it, and only ONE thread ever touches the
+# shared ONNX sessions -> no thread thrashing.
+# ---------------------------------------------------------------------------
+_ocr_thread_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ocr-worker")
+# threads=2 -> ORT SessionOptions.intra_op_num_threads=2, inter_op_num_threads=1
+# (see runtime/line_engine.py _Model). This prevents CPU thrashing on the host.
+OCR_INFERENCE_THREADS = 2
 
 # Model directory (gitignored — never committed to public repo)
 # Use absolute path based on this file's location so CWD changes never break it.
@@ -114,9 +154,14 @@ _nsfw_session_lock = asyncio.Lock()
 
 
 def _make_onnx_session_options() -> ort.SessionOptions:
-    """สร้าง ONNX Runtime SessionOptions แบบประหยัด RAM สูงสุดสำหรับ CPU."""
+    """สร้าง ONNX Runtime SessionOptions แบบประหยัด RAM สูงสุดสำหรับ CPU.
+
+    กำหนด intra_op_num_threads = 2 และ inter_op_num_threads = 1
+    เพื่อป้องกัน CPU Thrashing บน Docker Container ที่ os.cpu_count()
+    อ่านคอร์ของเครื่องโฮสต์หลัก
+    """
     so = ort.SessionOptions()
-    so.intra_op_num_threads = 1
+    so.intra_op_num_threads = 2
     so.inter_op_num_threads = 1
     so.enable_cpu_mem_arena = False
     so.enable_mem_pattern = False
@@ -354,6 +399,30 @@ def _downscale_image_if_needed(
     return img.resize((new_width, new_height), Image.Resampling.LANCZOS)
 
 
+# จำนวน px ที่เติมขอบเป็นสีขาวรอบภาพก่อนส่งเข้า OCR text detector
+OCR_EDGE_PADDING = 16
+
+
+def _to_bgr_with_padding(img: Image.Image, pad: int = OCR_EDGE_PADDING) -> "np.ndarray":
+    """แปลง PIL RGB image เป็น BGR numpy array ตามมาตรฐาน cv2.imread และเติมขอบขาวรอบภาพ.
+
+    OpenThai 2.2 LineOCR._load() คาดหวัง BGR numpy array (cv2.imread standard) — เรา
+    ตรวจสอบซอร์สโค้ดแล้ว (runtime/line_engine.py _load: bytes -> cv2.imdecode -> BGR,
+    numpy 3D -> ส่งต่อตรง ๆ เป็น BGR). เติม padding 16px เป็นสีขาวรอบภาพเพื่อให้ text
+    detector ตรวจจับกรอบข้อความภาษาไทยที่ชิดขอบภาพได้ครบถ้วน (BORDER_REPLICATE->สีขาว).
+    """
+    rgb = np.asarray(img, dtype=np.uint8)
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    if pad > 0:
+        bgr = cv2.copyMakeBorder(
+            bgr,
+            pad, pad, pad, pad,
+            borderType=cv2.BORDER_CONSTANT,
+            value=(255, 255, 255),
+        )
+    return np.ascontiguousarray(bgr)
+
+
 def _has_image_extension(filename: Optional[str]) -> bool:
     """Check if a filename has a supported image extension."""
     if not filename:
@@ -370,12 +439,58 @@ def _is_video_extension(filename: Optional[str]) -> bool:
     return any(lower.endswith(ext) for ext in (".mp4", ".mov", ".webm", ".avi", ".mkv"))
 
 
-async def _get_ocr_engine():
-    """Lazy-initialize and return a singleton LineEngine from OpenThai 2.2 OCR Text.
+def _load_ocr_in_process(model_dir_str: str) -> "_InProcessLineOCR":
+    """Load OpenThai 2.2 `LineOCR` IN-PROCESS (no ProcessPoolExecutor)."""
+    from runtime.line_engine import LineOCR
 
-    Downloads model files from Hugging Face on first use, adds the model
-    directory to sys.path, imports LineEngine from runtime.line_engine, and
-    creates a single reused instance (workers=2, threads=1).
+    # threads=OCR_INFERENCE_THREADS(2) -> intra_op=2 / inter_op=1 on every ORT
+    # session (det/rec/rec2/judge9) built by LineOCR._Model. run in one thread.
+    ocr = LineOCR(model_dir_str, threads=OCR_INFERENCE_THREADS)
+    return _InProcessLineOCR(ocr)
+
+
+class _InProcessLineOCR:
+    """Thin wrapper so the async OCR callers in this module stay unchanged.
+
+    It owns a single in-process `LineOCR` instance and runs `.read(png_bytes)`
+    (blocking, ONNX releases the GIL) inside a dedicated ThreadPoolExecutor with
+    max_workers=1. No subprocess / no re-import of the app in children.
+    """
+
+    def __init__(self, ocr) -> None:
+        self._ocr = ocr
+
+    @property
+    def backend(self):
+        return getattr(self._ocr, "backend", "onnxruntime")
+
+    def _run(self, image) -> dict:
+        # read() accepts bytes (decodes via cv2.imdecode -> BGR) or a BGR numpy
+        # array (cv2.imread standard). We feed a BGR array padded by the caller.
+        return self._ocr.read(image)
+
+    def read_sync(self, image) -> dict:
+        """Synchronous read for use inside a plain thread (e.g. video OCR), no executor."""
+        return self._ocr.read(image)
+
+    async def transcribe(self, image) -> dict:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(_ocr_thread_pool, self._run, image)
+
+    async def close(self) -> None:
+        # No owned process pool to shut down; keep the object.
+        pass
+
+
+async def _get_ocr_engine():
+    """Lazy-initialize and return a singleton IN-PROCESS OpenThai 2.2 OCR engine.
+
+    Download/verify model files from Hugging Face on first use, add the model
+    directory to sys.path, import `LineOCR` from runtime.line_engine, and wrap a
+    single reused instance in `_InProcessLineOCR` (driven by a one-thread
+    executor). This deliberately avoids `LineEngine`'s ProcessPoolExecutor that
+    misbehaves on Docker containers (re-spawns app -> PyNaCl spam + RAM ×2 +
+    20-37 s OCR timeouts).
     """
     global _ocr_engine
     if _ocr_engine is not None:
@@ -392,42 +507,39 @@ async def _get_ocr_engine():
                 "Required OCR dependency packages are missing; see error log above."
             )
 
-        logger.info(
-            "Downloading OpenThai 2.2 OCR Text model (%s) — this may take a few seconds on first use.",
-            OCR_REPO_ID,
-        )
-        # snapshot_download is blocking; run it in a thread
-        try:
-            model_path = await asyncio.to_thread(
-                lambda: __import__("huggingface_hub").snapshot_download(
-                    repo_id=OCR_REPO_ID,
-                    local_dir=str(OCR_MODEL_DIR),
-                )
+        # Ensure the model directory has the files we need before loading
+        if not (OCR_MODEL_DIR / "det.onnx").exists() or not (OCR_MODEL_DIR / "rec.onnx").exists():
+            logger.info(
+                "OpenThai 2.2 OCR Text model files not found — downloading (%s) — this may take a few seconds on first use.",
+                OCR_REPO_ID,
             )
-        except Exception as e:
-            logger.exception("Failed to download OpenThai OCR model repo_id=%s: %s", OCR_REPO_ID, e)
-            raise
+            # snapshot_download is blocking; run it in a thread
+            try:
+                await asyncio.to_thread(
+                    lambda: __import__("huggingface_hub").snapshot_download(
+                        repo_id=OCR_REPO_ID,
+                        local_dir=str(OCR_MODEL_DIR),
+                    )
+                )
+            except Exception as e:
+                logger.exception("Failed to download OpenThai OCR model repo_id=%s: %s", OCR_REPO_ID, e)
+                raise
 
         # Add model dir to sys.path so 'runtime.line_engine' can be imported
         model_dir_str = str(OCR_MODEL_DIR)
         if model_dir_str not in sys.path:
             sys.path.insert(0, model_dir_str)
 
-        # Import LineEngine and create instance (blocking, run in a thread)
-        def _load_engine() -> object:
-            from runtime.line_engine import LineEngine
-
-            return LineEngine(model_dir_str, workers=OCR_WORKERS, threads=1)
-
+        # Import LineOCR and create instance in-process (blocking, run one thread)
         try:
-            engine = await asyncio.to_thread(_load_engine)
+            engine = await asyncio.to_thread(_load_ocr_in_process, model_dir_str)
         except Exception as e:
             logger.exception(
-                "Failed to initialize OpenThai LineEngine from %s: %s", model_dir_str, e
+                "Failed to initialize in-process OpenThai LineOCR from %s: %s", model_dir_str, e
             )
             raise
         _ocr_engine = engine
-        logger.info("OpenThai 2.2 LineEngine loaded successfully.")
+        logger.info("OpenThai 2.2 LineOCR (in-process) loaded successfully (threads=%d).", OCR_INFERENCE_THREADS)
         return _ocr_engine
 
 
@@ -527,36 +639,70 @@ async def _ocr_image_bytes_internal(image_bytes: bytes) -> Tuple[str, float]:
 
     ใช้สำหรับเรียกซ้ำภายใน ocr_media_bytes (เฟรมของ GIF) โดยที่
     cache/rate-limit/semaphore ถูกจัดการในระดับบนแล้ว
+
+    Pipeline (เรียงลำดับสำคัญ):
+      1. เช็ก NSFW ก่อนเสมอ — ถ้าติดเกณฑ์ให้ตัดจบทันทีไม่ต้องรัน OCR
+      2. รัน OCR LineEngine และวัดเวลาที่ใช้
+      3. Log ผลลัพธ์และเวลาทุกครั้ง ห้ามกลืน Error เงียบๆ
     """
+    import time as _time
+
     engine = await _get_ocr_engine()
     if engine is None:
         logger.warning("OpenThai 2.2 LineEngine not loaded; cannot OCR.")
         return "", 0.0
 
-    # เตรียมภาพสำหรับ OCR (ย่อ + PNG bytes) ใน worker thread (blocking I/O เท่านั้น, ไม่มี event loop)
-    def _prepare_png_bytes() -> Optional[bytes]:
+    # เตรียมภาพสำหรับ OCR (ย่อ + แปลงเป็น BGR numpy พร้อม padding) ใน worker thread
+    # (blocking I/O เท่านั้น, ไม่มี event loop) — เป็นรายละเอียดปลีกย่อย: สร้าง PNG
+    # bytes แยกมาไว้สำหรับ NSFW detect ด้วย โดยขึ้นจากภาพที่ย่อแล้วตัวเดียวกัน
+    def _prepare_ocr_input() -> Optional[Tuple["np.ndarray", bytes]]:
         try:
             img = _load_image_from_bytes(image_bytes)
             if img is None:
                 return None
             img = _downscale_image_if_needed(img, OCR_MAX_DIMENSION)
+            # สำหรับ OCR: BGR numpy array + padding ขอบขาว 16px
+            bgr = _to_bgr_with_padding(img, pad=OCR_EDGE_PADDING)
+            # สำหรับ NSFW: PNG bytes (ตัวเดียวกัน ย่อแล้ว)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
-            return buf.getvalue()
+            png_bytes = buf.getvalue()
+            return bgr, png_bytes
         except Exception as exc:
-            logger.warning("Error preparing image bytes for OCR: %s", exc)
+            logger.warning("Error preparing image bytes for OCR: %s", exc, exc_info=True)
             return None
 
-    png_bytes = await asyncio.to_thread(_prepare_png_bytes)
-    if png_bytes is None:
+    prepared = await asyncio.to_thread(_prepare_ocr_input)
+    if prepared is None:
         return "", 0.0
+    bgr_array, png_bytes = prepared
 
-    # เรียก LineEngine.transcribe สำหรับ OCR (โดยตรงใน async context เดียวกัน)
+    # ---- ขั้นตอนที่ 1: รัน NSFW check ก่อน OCR เสมอ (ประหยัดเวลา—ไม่รัน OCR ถ้าติดเกณฑ์) ----
+    unsafe_score = 0.0
+    if ENABLE_NSFW_DETECTION:
+        try:
+            unsafe_score = await _nsfw_predict(png_bytes)
+        except Exception as exc:
+            logger.warning("NSFW prediction failed: %s", exc, exc_info=True)
+            unsafe_score = 0.0
+
+        if unsafe_score >= NSFW_THRESHOLD:
+            logger.info(
+                "NSFW short-circuit (score=%.4f >= %.2f) — skipping OCR", unsafe_score, NSFW_THRESHOLD
+            )
+            return "", unsafe_score
+
+    # ---- ขั้นตอนที่ 2: รัน LineOCR (in-process ผ่าน ThreadPoolExecutor) สำหรับ OCR และวัดเวลา ----
+    start = _time.monotonic()
     try:
-        result = await engine.transcribe(png_bytes)
+        result = await engine.transcribe(bgr_array)
     except Exception as exc:
-        logger.exception("OpenThai 2.2 LineEngine.transcribe failed: %s", exc)
-        return "", 0.0
+        elapsed = _time.monotonic() - start
+        logger.warning(
+            "OpenThai 2.2 LineOCR.read failed after %.2fs: %s", elapsed, exc, exc_info=True
+        )
+        return "", unsafe_score
+    elapsed = _time.monotonic() - start
 
     # result is expected to be a dict with key "text"
     if isinstance(result, dict):
@@ -568,19 +714,11 @@ async def _ocr_image_bytes_internal(image_bytes: bytes) -> Tuple[str, float]:
 
     ocr_text = text.strip() if text and text.strip() else ""
 
-    # รัน NSFW detection ONNX (ถ้าฟีเจอร์เปิดอยู่)
-    unsafe_score = 0.0
-    if ENABLE_NSFW_DETECTION:
-        try:
-            unsafe_score = await _nsfw_predict(png_bytes)
-        except Exception as exc:
-            logger.exception("NSFW prediction failed: %s", exc)
-            unsafe_score = 0.0
-
+    # Log ผลลัพธ์ OCR และเวลาที่ใช้ทุกครั้ง ห้ามกลืนเงียบๆ
     if ocr_text:
-        logger.info("Local OCR result: %s", ocr_text)
-    if unsafe_score > 0:
-        logger.info("NSFW unsafe_score: %.4f", unsafe_score)
+        logger.info("Local OCR result (%.2fs): %s", elapsed, ocr_text)
+    else:
+        logger.info("Local OCR result (%.2fs): no text detected", elapsed)
 
     return ocr_text, unsafe_score
 
@@ -808,11 +946,9 @@ def _ocr_predict_sync(png_bytes: bytes) -> str:
         if img is None:
             return ""
         img = _downscale_image_if_needed(img, OCR_MAX_DIMENSION)
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        prepared_png = buf.getvalue()
+        bgr = _to_bgr_with_padding(img, pad=OCR_EDGE_PADDING)
 
-        result = _ocr_engine.transcribe(prepared_png)
+        result = _ocr_engine.read_sync(bgr)
         if isinstance(result, dict):
             text = result.get("text", "")
         elif isinstance(result, str):
@@ -821,7 +957,7 @@ def _ocr_predict_sync(png_bytes: bytes) -> str:
             text = str(result)
         return text.strip() if text and text.strip() else ""
     except Exception as exc:
-        logger.warning("OCR sync inference failed: %s", exc)
+        logger.warning("OCR sync inference failed: %s", exc, exc_info=True)
         return ""
 
 
@@ -1038,11 +1174,11 @@ async def ocr_media_bytes(
 
         await _ocr_cache_put(cache_key, combined)
         await _nsfw_cache_put(cache_key, max_unsafe)
-        gif_tag = " (GIF)" if is_gif else ""
-        if combined:
-            logger.info("Local OCR result%s: %s", gif_tag, combined)
-        if max_unsafe > 0:
-            logger.info("NSFW unsafe_score%s: %.4f", gif_tag, max_unsafe)
+        # NOTE: OCR result + timing is already logged per image/frame inside
+        # `_ocr_image_bytes_internal`, and the NSFW score is logged once per
+        # message in `moderator.py`. Avoid re-printing "Local OCR result" and
+        # "NSFW unsafe_score" here (was producing duplicate consecutive lines
+        # for a single image/GIF).
         return combined, max_unsafe
     finally:
         _ocr_semaphore.release()

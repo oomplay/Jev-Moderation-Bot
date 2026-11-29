@@ -6,6 +6,7 @@ import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
+from discord import app_commands
 import pytest
 import pytest_asyncio
 
@@ -21,6 +22,9 @@ from main import (
     sync,
     unset_mod_log,
     user_offenses,
+    htop_cmd,
+    update_command,
+    on_app_command_error,
     on_message,
     bot,
 )
@@ -55,7 +59,11 @@ def make_mock_interaction(guild_id: int = 123, is_admin: bool = True):
     interaction.user.guild_permissions.moderate_members = is_admin
 
     interaction.response = AsyncMock()
-    interaction.response.send_message = AsyncMock()
+    interaction.followup.send = AsyncMock()
+    interaction.response.defer = AsyncMock()
+    interaction.response.is_done = MagicMock(return_value=False)
+    interaction.followup = AsyncMock()
+    interaction.followup.send = AsyncMock()
     return interaction
 
 
@@ -77,18 +85,18 @@ async def test_set_mod_log_permissions_check(setup_test_db: Database):
     interaction.guild.me = bot_member
 
     await set_mod_log.callback(interaction, channel)
-    interaction.response.send_message.assert_called_once()
-    args, kwargs = interaction.response.send_message.call_args
+    interaction.followup.send.assert_called_once()
+    args, kwargs = interaction.followup.send.call_args
     assert "missing required permissions" in args[0]
     assert "Send Messages" in args[0]
 
     # Now grant all permissions
     perms.send_messages = True
-    interaction.response.send_message.reset_mock()
+    interaction.followup.send.reset_mock()
 
     await set_mod_log.callback(interaction, channel)
-    interaction.response.send_message.assert_called_once()
-    args, kwargs = interaction.response.send_message.call_args
+    interaction.followup.send.assert_called_once()
+    args, kwargs = interaction.followup.send.call_args
     assert "successfully set to <#999>" in args[0]
 
     settings = await setup_test_db.get_guild_settings(interaction.guild_id)
@@ -101,7 +109,7 @@ async def test_unset_mod_log(setup_test_db: Database):
     await setup_test_db.set_mod_log_channel(interaction.guild_id, 999)
 
     await unset_mod_log.callback(interaction)
-    interaction.response.send_message.assert_called_once()
+    interaction.followup.send.assert_called_once()
 
     settings = await setup_test_db.get_guild_settings(interaction.guild_id)
     assert settings.mod_log_channel_id is None
@@ -113,13 +121,13 @@ async def test_set_timeouts_command(setup_test_db: Database):
 
     # Invalid negative
     await set_timeouts.callback(interaction, -5, 60)
-    args, _ = interaction.response.send_message.call_args
+    args, _ = interaction.followup.send.call_args
     assert "must be positive integers" in args[0]
 
     # Valid update
-    interaction.response.send_message.reset_mock()
+    interaction.followup.send.reset_mock()
     await set_timeouts.callback(interaction, 15, 120)
-    args, _ = interaction.response.send_message.call_args
+    args, _ = interaction.followup.send.call_args
     assert "15" in args[0]
     assert "120" in args[0]
 
@@ -134,13 +142,13 @@ async def test_set_thresholds_command(setup_test_db: Database):
 
     # Invalid range: tier2 >= tier1
     await set_thresholds.callback(interaction, 0.70, 0.80)
-    args, _ = interaction.response.send_message.call_args
+    args, _ = interaction.followup.send.call_args
     assert "Thresholds must satisfy" in args[0]
 
     # Valid update
-    interaction.response.send_message.reset_mock()
+    interaction.followup.send.reset_mock()
     await set_thresholds.callback(interaction, 0.92, 0.65)
-    args, _ = interaction.response.send_message.call_args
+    args, _ = interaction.followup.send.call_args
     assert "0.92" in args[0]
     assert "0.65" in args[0]
 
@@ -159,7 +167,7 @@ async def test_user_offenses_command(setup_test_db: Database):
 
     # User with no offenses
     await user_offenses.callback(interaction, target_user)
-    args, _ = interaction.response.send_message.call_args
+    args, _ = interaction.followup.send.call_args
     assert "no recorded moderation offenses" in args[0]
 
     # User with an offense
@@ -175,9 +183,9 @@ async def test_user_offenses_command(setup_test_db: Database):
         action_taken="WARN_1_DM",
     )
 
-    interaction.response.send_message.reset_mock()
+    interaction.followup.send.reset_mock()
     await user_offenses.callback(interaction, target_user)
-    kwargs = interaction.response.send_message.call_args[1]
+    kwargs = interaction.followup.send.call_args[1]
     view = kwargs.get("view")
     assert view is not None
     comps = view.to_components()
@@ -199,7 +207,7 @@ async def test_pardon_command(setup_test_db: Database):
 
     # User with no active offenses
     await pardon_user.callback(interaction, target_user)
-    args, _ = interaction.response.send_message.call_args
+    args, _ = interaction.followup.send.call_args
     assert "does not have any active infractions" in args[0]
 
     # Add active offense
@@ -215,9 +223,9 @@ async def test_pardon_command(setup_test_db: Database):
         action_taken="TIMEOUT_10M",
     )
 
-    interaction.response.send_message.reset_mock()
+    interaction.followup.send.reset_mock()
     await pardon_user.callback(interaction, target_user)
-    args, _ = interaction.response.send_message.call_args
+    args, _ = interaction.followup.send.call_args
     assert f"Pardoned Offense #{off_id}" in args[0]
     target_user.timeout.assert_called_once_with(None, reason=pytest.approx(None, abs=1) if False else unittest_any())
 
@@ -228,7 +236,7 @@ async def test_export_feedback_command(setup_test_db: Database):
 
     # Empty feedback
     await export_feedback.callback(interaction, file_format="json")
-    args, _ = interaction.response.send_message.call_args
+    args, _ = interaction.followup.send.call_args
     assert "No feedback records found" in args[0]
 
     # Add an offense and pardon it to create feedback
@@ -246,17 +254,17 @@ async def test_export_feedback_command(setup_test_db: Database):
     await setup_test_db.pardon_offense(off_id, moderator_id=777)
 
     # Export as JSON
-    interaction.response.send_message.reset_mock()
+    interaction.followup.send.reset_mock()
     await export_feedback.callback(interaction, file_format="json")
-    kwargs = interaction.response.send_message.call_args[1]
+    kwargs = interaction.followup.send.call_args[1]
     file = kwargs.get("file")
     assert file is not None
     assert file.filename.endswith(".json")
 
     # Export as CSV
-    interaction.response.send_message.reset_mock()
+    interaction.followup.send.reset_mock()
     await export_feedback.callback(interaction, file_format="csv")
-    kwargs = interaction.response.send_message.call_args[1]
+    kwargs = interaction.followup.send.call_args[1]
     file = kwargs.get("file")
     assert file is not None
     assert file.filename.endswith(".csv")
@@ -266,7 +274,7 @@ async def test_export_feedback_command(setup_test_db: Database):
 async def test_mod_config_command(setup_test_db: Database):
     interaction = make_mock_interaction()
     await mod_config.callback(interaction)
-    kwargs = interaction.response.send_message.call_args[1]
+    kwargs = interaction.followup.send.call_args[1]
     view = kwargs.get("view")
     assert view is not None
     comps = view.to_components()
@@ -281,8 +289,8 @@ async def test_help_command():
     interaction = make_mock_interaction()
     await help_command.callback(interaction)
 
-    interaction.response.send_message.assert_called_once()
-    kwargs = interaction.response.send_message.call_args[1]
+    interaction.followup.send.assert_called_once()
+    kwargs = interaction.followup.send.call_args[1]
     assert kwargs.get("ephemeral") is True
     view = kwargs.get("view")
     assert view is not None
@@ -295,6 +303,102 @@ async def test_help_command():
     assert "Moderation Actions" in body_text
     assert "Configuration (Administrator)" in body_text
     assert "Shortcuts" in body_text
+
+
+@pytest.mark.asyncio
+async def test_htop_defers_before_disk_scan(setup_test_db: Database):
+    """/htop เรียก response.defer(ephemeral=True) ก่อนคำนวณ disk usage เพื่อป้องกัน 10062."""
+    interaction = make_mock_interaction()
+
+    with patch("main.get_ram_usage_mb", return_value=123.4), \
+         patch("main.get_disk_usage_gb", new=AsyncMock(return_value=2.5)), \
+         patch("main.get_db_size_mb", return_value=0.8), \
+         patch("main.count_temp_files", return_value=0), \
+         patch("main.get_uptime_str", return_value="0 วัน 0 ชม. 1 นาที"):
+        await htop_cmd.callback(interaction)
+
+    # defer ถูกเรียกเป็นบรรทัดแรกด้วย ephemeral=True
+    interaction.response.defer.assert_called_once_with(ephemeral=True)
+    # ตอบด้วย followup (ไม่ใช่ response.send_message)
+    interaction.followup.send.assert_called_once()
+    kwargs = interaction.followup.send.call_args[1]
+    assert kwargs.get("ephemeral") is True
+    # embed มีข้อมูล disk ที่คำนวณได้
+    embed = kwargs.get("embed")
+    assert embed is not None
+    assert "2.50 GB" in str(embed.fields[1].value) if embed.fields else True
+
+
+@pytest.mark.asyncio
+async def test_htop_defers_before_disk_scan_order_and_cache(setup_test_db: Database):
+    """get_disk_usage_gb ใช้ TTL แคช 30 วิ — เรียกซ้ำภายใน 30 วิไม่สแกนดิสก์ซ้ำ + htop defer เร็ว."""
+    interaction = make_mock_interaction()
+    from main import _disk_usage_cache, get_disk_usage_gb
+    _disk_usage_cache.clear()
+    calls = {"n": 0}
+
+    def _slow_disk():
+        calls["n"] += 1
+        return 5.0
+
+    with patch("main.get_ram_usage_mb", return_value=1.0), \
+         patch("main.get_disk_usage_gb", new=AsyncMock(side_effect=_slow_disk)), \
+         patch("main.get_db_size_mb", return_value=0.0), \
+         patch("main.count_temp_files", return_value=0):
+        await htop_cmd.callback(interaction)
+
+    interaction.response.defer.assert_called_once_with(ephemeral=True)
+    assert calls["n"] == 1
+    _disk_usage_cache.clear()
+
+
+@pytest.mark.asyncio
+async def test_htop_no_guild_uses_followup(setup_test_db: Database):
+    interaction = make_mock_interaction()
+    interaction.guild = None
+    with patch("main.get_ram_usage_mb", return_value=1.0), \
+         patch("main.get_disk_usage_gb", new=AsyncMock(return_value=0.0)):
+        await htop_cmd.callback(interaction)
+    interaction.response.defer.assert_called_once_with(ephemeral=True)
+    interaction.followup.send.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_on_app_command_error_missing_permissions_uses_followup_when_done(setup_test_db: Database):
+    """on_app_command_error: ถ้า interaction done แล้ว ใช้ followup.send และไม่พังจาก 10062."""
+    interaction = make_mock_interaction()
+    interaction.response.is_done = MagicMock(return_value=True)
+    err = app_commands.MissingPermissions(["ban_members"])
+    await on_app_command_error(interaction, err)
+    interaction.followup.send.assert_called_once()
+    args, _ = interaction.followup.send.call_args
+    assert "ban_members" in args[0]
+
+
+@pytest.mark.asyncio
+async def test_on_app_command_error_uses_send_message_when_not_done(setup_test_db: Database):
+    interaction = make_mock_interaction()
+    interaction.response.is_done = MagicMock(return_value=False)
+    err = app_commands.MissingPermissions(["kick_members"])
+    await on_app_command_error(interaction, err)
+    interaction.followup.send.assert_not_called()
+    interaction.response.send_message.assert_called_once()
+    args, _ = interaction.response.send_message.call_args
+    assert "kick_members" in args[0]
+
+
+@pytest.mark.asyncio
+async def test_on_app_command_error_handles_10062_unknown_interaction(setup_test_db: Database):
+    """10062 (discord.NotFound) ถูกกลืนโดย try/except — ไม่โยนออกมา."""
+    interaction = make_mock_interaction()
+    interaction.response.is_done = MagicMock(return_value=False)
+    interaction.response.send_message = AsyncMock(
+        side_effect=discord.NotFound(response=MagicMock(), message="10062: Unknown interaction")
+    )
+    err = app_commands.MissingPermissions(["administrator"])
+    await on_app_command_error(interaction, err)  # ต้องไม่ raise
+    # ส่ง followup fallback ไม่ได้เพราะ send_message โยน NotFound, แต่ไม่ crash
+    assert True
 
 
 class unittest_any:

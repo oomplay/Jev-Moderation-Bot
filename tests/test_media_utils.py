@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
+import time
 from unittest.mock import patch, MagicMock, AsyncMock
 
 import pytest
@@ -22,10 +24,13 @@ from media_utils import (
     _ocr_engine,
     _ocr_semaphore,
     _user_rate_limits,
+    OCR_MODEL_DIR,
+    _ocr_image_bytes_internal,
     extract_media_from_message,
     ocr_image_bytes,
     ocr_media_bytes,
 )
+from config import NSFW_THRESHOLD
 
 
 # ---------------------------------------------------------------------------
@@ -50,6 +55,102 @@ def make_animated_gif_bytes(frame_count: int = 5, width: int = 400, height: int 
     buf = io.BytesIO()
     frames[0].save(buf, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
     return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Thai+English real-text image helpers (for integration tests, no mock of OCR)
+# ---------------------------------------------------------------------------
+
+def _find_thai_font() -> str:
+    """ค้นหา Noto Sans Thai font ที่ติดตั้งอยู่ในระบบ (สำหรับวาดข้อความจริง)."""
+    candidates = [
+        "/usr/share/fonts/truetype/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansThai-Regular.ttf",
+        "/usr/share/fonts/truetype/lato/Lato-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def make_text_image_bytes(
+    thai_text: str = "สวัสดีครับ ภาษาไทย",
+    en_text: str = "HELLO WORLD 123",
+    width: int = 900,
+    height: int = 260,
+    font_size: int = 64,
+) -> bytes:
+    """วาดข้อความภาษาไทย + อังกฤษจริงลงบนภาพ PNG สีขาวด้วย Pillow (ตอบ: image bytes)."""
+    font_path = _find_thai_font()
+    font = ImageFont.load_default() if font_path is None else None
+    if font_path:
+        try:
+            font = ImageFont.truetype(font_path, font_size)
+        except Exception:
+            font = None
+
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    if font:
+        draw.text((30, 40), thai_text, font=font, fill=(0, 0, 0))
+        draw.text((30, 40 + font_size + 20), en_text, font=font, fill=(0, 0, 0))
+    else:
+        draw.text((30, 60), "HELLO WORLD 123", font=font, fill=(0, 0, 0))
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@pytest.mark.skipif(
+    not (OCR_MODEL_DIR / "det.onnx").exists() or not (OCR_MODEL_DIR / "rec.onnx").exists(),
+    reason="OpenThai OCR model files not present locally",
+)
+@pytest.mark.asyncio
+async def test_ocr_image_bytes_internal_real_image_reads_thai():
+    """INTEGRATION: สร้างภาพ PNG ของจริง (ข้อความภาษาไทย+อังกฤษ) แล้วสแกนด้วย OpenThai 2.2
+    LineOCR จริง (ไม่ Mock engine) — ต้องอ่านข้อความออกมาได้จริง ไม่คืนค่าว่าง และใช้เวลา < 2 วินาที.
+
+    Note: ปิด NSFW โดย mock _nsfw_predict=0 เพื่อโฟกัสเฉพาะ OCR จริง (NSFW มีเทสต์แยก).
+    """
+    image_bytes = make_text_image_bytes()
+
+    media_utils._ocr_engine = None  # บังคับให้โหลด LineOCR จริงครั้งแรก
+    try:
+        start = time.perf_counter()
+        with patch("media_utils._nsfw_predict", new=AsyncMock(return_value=0.0)):
+            text, unsafe = await _ocr_image_bytes_internal(image_bytes)
+        elapsed = time.perf_counter() - start
+
+        assert text is not None
+        assert text.strip() != "", f"OCR ไม่คืนข้อความจริง! ได้ value={text!r}"
+        assert "สวัสดี" in text or "HELLO" in text or "ภาษาไทย" in text or "WORLD" in text, (
+            f"OCR ไม่พบข้อความที่วาดไว้ (ได้: {text!r})"
+        )
+        assert elapsed < 2.0, f"OCR ใช้เวลานานเกิน 2 วินาที: {elapsed:.3f}s"
+    finally:
+        media_utils._ocr_engine = None
+
+
+@pytest.mark.asyncio
+async def test_to_bgr_with_padding_produces_bgr_with_16px_border():
+    """ตรวจหน่วยย่อย: _to_bgr_with_padding ให้ผลลัพธ์เป็น BGR uint8 3 ช่อง + ขอบขาว 16px."""
+    from media_utils import _to_bgr_with_padding, OCR_EDGE_PADDING
+
+    img = Image.new("RGB", (100, 80), (10, 20, 30))
+    bgr = _to_bgr_with_padding(img, pad=OCR_EDGE_PADDING)
+    assert bgr.ndim == 3 and bgr.shape[2] == 3
+    assert bgr.dtype.name == "uint8"
+    # ภาพ 100x80 + ขอบ 16px แต่ละด้าน -> 132x112
+    assert bgr.shape[0] == 80 + 2 * OCR_EDGE_PADDING
+    assert bgr.shape[1] == 100 + 2 * OCR_EDGE_PADDING
+    # BGR: พิกเซล (20,30,10) -> (บี, กรีน, เรด) = (30,20,10)
+    px = bgr[OCR_EDGE_PADDING, OCR_EDGE_PADDING]
+    assert tuple(int(v) for v in px) == (30, 20, 10), f"ต้องเป็น BGR ได้ {tuple(px)}"
+    # ขอบขาว
+    assert tuple(int(v) for v in bgr[0, 0]) == (255, 255, 255)
 
 
 @pytest.fixture(autouse=True)
@@ -427,13 +528,27 @@ async def test_nsfw_predict_returns_unsafe_score():
 
 @pytest.mark.asyncio
 async def test_ocr_media_bytes_returns_unsafe_score():
-    """ocr_media_bytes คืนค่า (ocr_text, unsafe_score) เป็น tuple"""
+    """OCR ได้ข้อความ และคืน unsafe_score ต่ำ (ภาพปลอดภัย → ผ่าน OCR)"""
     image_bytes = make_static_image_bytes()
     with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="ข้อความทดสอบ")), \
-         patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.75)):
+         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=0.2)):
         text, unsafe = await ocr_media_bytes(image_bytes)
         assert "ข้อความทดสอบ" in text
-        assert unsafe > 0.5, f"Expected unsafe > 0.5, got {unsafe}"
+        assert 0.0 < unsafe < NSFW_THRESHOLD, f"Expected low unsafe, got {unsafe}"
+
+
+@pytest.mark.asyncio
+async def test_ocr_media_bytes_nsfw_short_circuit_skips_ocr():
+    """NSFW-first: unsafe >= threshold → ข้าม OCR ทันที คืนข้อความว่าง (ไม่รัน OCR เสียเวลาฟรี)"""
+    image_bytes = make_static_image_bytes()
+    mock_engine = _MockLineEngine(text="ไม่ควรถูกอ่าน")
+    mock_engine.calls = []
+    with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=mock_engine), \
+         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=0.9)):
+        text, unsafe = await ocr_media_bytes(image_bytes)
+        # NSFW เกินเกณฑ์ → ไม่เสียเวลารัน OCR → ข้อความว่าง แต่ยังส่ง unsafe score กลับ
+        assert text == ""
+        assert unsafe >= NSFW_THRESHOLD
 
 
 @pytest.mark.asyncio
@@ -446,13 +561,13 @@ async def test_extract_media_from_message_returns_unsafe_scores():
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
          patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="คำทดสอบ")), \
-         patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.9)):
+         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=0.2)):
         results = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(results) == 1
     text, unsafe = results[0]
     assert "คำทดสอบ" in text
-    assert unsafe > 0.5, f"Expected unsafe > 0.5, got {unsafe}"
+    assert 0.0 < unsafe < NSFW_THRESHOLD, f"Expected low unsafe, got {unsafe}"
 
 
 @pytest.mark.asyncio
