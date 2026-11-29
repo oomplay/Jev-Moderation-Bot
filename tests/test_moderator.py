@@ -1898,7 +1898,7 @@ async def test_video_nsfw_triggers_moderation_no_llm_api(db: Database):
         msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
         with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("ข้อความในวิดีโอ", 0.85, 0.0)]):
+                   return_value=[("ข้อความในวิดีโอ", 0.85, 0.0, None)]):
             was_moderated = await mod.handle_message(msg)
 
         assert was_moderated is True
@@ -1945,7 +1945,7 @@ async def test_video_clean_no_nsfw_allows_through(db: Database):
         msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
         with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("", 0.10, 0.0)]):
+                   return_value=[("", 0.10, 0.0, None)]):
             was_moderated = await mod.handle_message(msg)
 
         assert was_moderated is False
@@ -2036,7 +2036,7 @@ async def test_video_ocr_text_in_state_summary(db: Database):
         msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
         with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("คำด่าที่พบในวิดีโอ", 0.10, 0.0)]):
+                   return_value=[("คำด่าที่พบในวิดีโอ", 0.10, 0.0, None)]):
             was_moderated = await mod.handle_message(msg)
 
         assert was_moderated is False

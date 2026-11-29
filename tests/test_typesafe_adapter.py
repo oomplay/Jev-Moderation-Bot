@@ -781,7 +781,7 @@ async def test_max_attempts_limit_respected():
 
 @pytest.mark.asyncio
 async def test_payload_contains_max_tokens_and_temperature_zero():
-    """Payload ต้องมี max_tokens=200 และ temperature=0.0 ทุกครั้ง"""
+    """Payload ต้องมี max_tokens >= 4096 และ temperature=0.0 ทุกครั้ง"""
     from typesafe import ProviderConfig
 
     p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="m1", timeout=5.0)
@@ -807,8 +807,9 @@ async def test_payload_contains_max_tokens_and_temperature_zero():
     with patch("httpx.AsyncClient.post", side_effect=capture_post):
         await client.evaluate("Hello", questions)
 
-    assert captured_payload.get("max_tokens") == config.CUSTOM_API_MAX_TOKENS, (
-        f"Expected max_tokens={config.CUSTOM_API_MAX_TOKENS}, got {captured_payload.get('max_tokens')}"
+    # max_tokens is enforced to be >= 4096 to prevent Reasoning models from hitting ceiling
+    assert captured_payload.get("max_tokens") >= 4096, (
+        f"Expected max_tokens >= 4096, got {captured_payload.get('max_tokens')}"
     )
     assert captured_payload.get("temperature") == 0.0, f"Expected temperature=0.0, got {captured_payload.get('temperature')}"
 

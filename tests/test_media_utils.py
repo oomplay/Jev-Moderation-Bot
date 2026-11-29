@@ -615,7 +615,7 @@ async def test_nsfw_high_score_not_skipped():
 
 
 # ---------------------------------------------------------------------------
-# Anti-SSRF Tests — download_image_bytes must only accept Discord CDN/Proxy URLs
+# Race Condition Tests — per-message locks prevent double processing
 # ---------------------------------------------------------------------------
 
 class TestAntiSSRF:
@@ -919,7 +919,7 @@ class TestVideoDiskStreaming:
             async def __aexit__(self, *args):
                 pass
 
-            async def get(self, url, follow_redirects=True):
+            async def get(self, url, follow_redirects=True, headers=None):
                 return MockResponse()
 
         with patch("media_utils.httpx.AsyncClient", return_value=MockClient()), \
@@ -968,7 +968,7 @@ class TestVideoDiskStreaming:
             async def __aexit__(self, *args):
                 pass
 
-            async def get(self, url, follow_redirects=True):
+            async def get(self, url, follow_redirects=True, headers=None):
                 return MockResponse()
 
         with patch("media_utils.httpx.AsyncClient", return_value=MockClient()), \
@@ -1115,7 +1115,7 @@ class TestVideoFrameProcessing:
                  patch("media_utils._nsfw_predict_sync", return_value=(0.90, 0.0)), \
                  patch("media_utils.NSFW_THRESHOLD", 0.60):
 
-                ocr_text, nsfw, nsfl = process_video_on_disk(temp_path)
+                ocr_text, nsfw, nsfl, storyboard = process_video_on_disk(temp_path)
 
                 assert max(nsfw, nsfl) >= 0.60, f"ควรตรวจพบ NSFW: nsfw={nsfw} nsfl={nsfl}"
                 assert ocr_text == "", "ไม่ควร OCR เมื่อเจอ NSFW แล้วหยุดทันที"
@@ -1161,7 +1161,7 @@ async def test_process_video_nsfl_short_circuit_first_frame():
              patch("media_utils._nsfw_predict_sync", return_value=(0.0, 0.80)), \
              patch("media_utils.NSFL_SUGGESTIVE_THRESHOLD", 0.30):
 
-            ocr_text, nsfw, nsfl = process_video_on_disk(temp_path)
+            ocr_text, nsfw, nsfl, storyboard = process_video_on_disk(temp_path)
 
             assert nsfl >= 0.30, f"ควรตรวจพบ NSFL: {nsfl}"
             assert ocr_text == "", "ไม่ควร OCR เมื่อเจอ NSFL แล้วหยุดทันที"

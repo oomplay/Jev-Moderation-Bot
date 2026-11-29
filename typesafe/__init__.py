@@ -431,11 +431,15 @@ class AsyncTypeSafe:
                 if provider.api_key:
                     headers["Authorization"] = f"Bearer {provider.api_key}"
 
+                # Enforce max_tokens >= 4096 to prevent Reasoning models from hitting
+                # the ceiling before producing complete JSON responses.
+                # If .env has old value (e.g., 1024), this ensures adequate token budget.
+                max_tokens = max(config.CUSTOM_API_MAX_TOKENS, 4096)
                 payload: Dict[str, Any] = {
                     "model": provider.model or target_model,
                     "messages": messages_to_send,
                     "temperature": 0.0,
-                    "max_tokens": config.CUSTOM_API_MAX_TOKENS,
+                    "max_tokens": max_tokens,
                 }
 
                 try:
@@ -622,7 +626,19 @@ class AsyncTypeSafe:
         choices_data = data.get("choices", [])
         answers_data: Dict[str, Any] = {}
         if choices_data:
-            content = choices_data[0].get("message", {}).get("content", "")
+            choice = choices_data[0]
+            message_data = choice.get("message", {})
+            content = message_data.get("content", "")
+            finish_reason = choice.get("finish_reason", None)
+            # Log finish_reason for debugging empty responses
+            if not content or not content.strip():
+                # Check fallback fields: tool_calls, function_call, or refusal
+                refusal = message_data.get("refusal", None)
+                tool_calls = message_data.get("tool_calls", None)
+                logger.warning(
+                    "Model returned empty content: finish_reason=%s, refusal=%s, tool_calls=%s",
+                    finish_reason, refusal, tool_calls
+                )
             answers_data = self._parse_json_content(content)
 
         results: Dict[str, QuestionResult] = {}

@@ -471,6 +471,13 @@ async def _process_nickname_guard(member: discord.Member, nickname: str, is_join
 # Dedup set: message IDs already moderated via on_message_edit
 _recently_moderated: set[int] = set()
 
+# Per-message moderation locks (LRU, max 500 entries) — prevents on_message and
+# on_message_edit from processing the same message.id simultaneously.
+# If on_message already punished a message, on_message_edit skips entirely.
+_message_moderation_locks: "OrderedDict[int, asyncio.Lock]" = OrderedDict()
+_message_locks_guard = asyncio.Lock()
+MESSAGE_LOCKS_MAX = 500
+
 # Per-message debounce locks (prevents rapid re-edits from triggering multiple checks)
 _edit_debounce_locks: dict[int, asyncio.Lock] = {}
 _edit_debounce_locks_guard = asyncio.Lock()
@@ -496,6 +503,19 @@ _NICKNAME_COOLDOWN: "dict[int, float]" = {}
 # Track nicknames recently changed by the bot to avoid re-checking (key = user_id, value = timestamp)
 _NICKNAME_JUST_CHANGED: "dict[int, float]" = {}
 _NICKNAME_JUST_CHANGED_TTL = 10.0  # seconds
+
+
+async def _get_message_lock(message_id: int) -> asyncio.Lock:
+    """Get or create a per-message moderation lock (LRU, max 500 entries)."""
+    async with _message_locks_guard:
+        lock = _message_moderation_locks.get(message_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            _message_moderation_locks[message_id] = lock
+            # LRU eviction if exceeding max
+            while len(_message_moderation_locks) > MESSAGE_LOCKS_MAX:
+                _message_moderation_locks.popitem(last=False)
+        return lock
 
 
 async def _get_edit_lock(message_id: int) -> asyncio.Lock:
@@ -583,12 +603,24 @@ async def on_message(message: discord.Message) -> None:
         except Exception as exc:
             logger.warning("Failed to cache message %s: %s", message.id, exc)
 
-    # 3. Run moderation pipeline
-    try:
-        was_moderated = await moderator.handle_message(message)
-    except Exception as exc:
-        logger.exception("Unexpected error in moderation handler: %s", exc)
-        was_moderated = False
+    # 3. Run moderation pipeline with per-message lock (prevents race with on_message_edit)
+    lock = await _get_message_lock(message.id)
+    async with lock:
+        # Dedup: skip if already moderated (e.g., by on_message_edit)
+        if message.id in _recently_moderated:
+            if not was_moderated:
+                await bot.process_commands(message)
+            return
+        try:
+            was_moderated = await moderator.handle_message(message)
+        except Exception as exc:
+            logger.exception("Unexpected error in moderation handler: %s", exc)
+            was_moderated = False
+        # Mark as moderated to prevent on_message_edit from re-processing
+        _recently_moderated.add(message.id)
+        # Clean up old entries occasionally
+        if len(_recently_moderated) > 1000:
+            _recently_moderated.clear()
 
     # 4. If message was not removed by moderation, allow normal command processing
     if not was_moderated:
@@ -657,20 +689,27 @@ async def on_message_edit(before: discord.Message, after: discord.Message) -> No
         # Note: In production, we'd check if the message was edited again during the sleep.
         # For simplicity, we proceed with the current state of `after`.
 
-    # Dedup: avoid processing the same message twice
+    # Dedup: avoid processing the same message twice (already handled by on_message)
     if after.id in _recently_moderated:
+        logger.info("Message %s already moderated — skipping on_message_edit", after.id)
         return
-    _recently_moderated.add(after.id)
 
-    # Clean up old entries occasionally to prevent unbounded growth
-    if len(_recently_moderated) > 1000:
-        _recently_moderated.clear()
-
-    # Re-run moderation on the updated message
-    try:
-        await moderator.handle_message(after)
-    except Exception as exc:
-        logger.exception("Unexpected error in on_message_edit handler: %s", exc)
+    # Acquire per-message lock (shared with on_message)
+    lock = await _get_message_lock(after.id)
+    async with lock:
+        # Double-check after acquiring lock (prevents race condition)
+        if after.id in _recently_moderated:
+            logger.info("Message %s already moderated under lock — skipping", after.id)
+            return
+        _recently_moderated.add(after.id)
+        # Clean up old entries occasionally
+        if len(_recently_moderated) > 1000:
+            _recently_moderated.clear()
+        # Re-run moderation on the updated message
+        try:
+            await moderator.handle_message(after)
+        except Exception as exc:
+            logger.exception("Unexpected error in on_message_edit handler: %s", exc)
 
 @bot.event
 async def on_member_join(member: discord.Member) -> None:

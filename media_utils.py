@@ -970,16 +970,29 @@ async def download_image_bytes(
 ) -> Optional[bytes]:
     """Download image bytes from a URL with size limit.
 
-    Anti-SSRF: Only Discord CDN/Proxy domains are allowed. Any other URL
-    (including user-supplied links, IP grabbers, or external hosts) is
-    rejected immediately without making an HTTP request.
+    Anti-SSRF: Validates that the URL does not resolve to private/reserved IPs
+    (loopback, link-local, multicast, or private ranges). Public external URLs
+    (e.g., Pixiv, Imgur, Discord CDN) are allowed. Any URL resolving to a
+    private IP or failing DNS lookup is rejected before making an HTTP request.
+    
+    Anti-Hotlink: Uses smart Referer headers based on target domain (pixiv.net
+    gets https://www.pixiv.net/, others get their origin). Standard browser
+    User-Agent prevents blocking by image hosts.
     """
-    if not _is_discord_cdn_url(url):
-        logger.warning("Blocked non-Discord-CDN URL (Anti-SSRF): %s", url)
+    if not await _validate_url_no_ssrf(url):
+        logger.warning("Blocked private/reserved IP URL (Anti-SSRF): %s", url)
         return None
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(url, follow_redirects=True)
+            resp = await client.get(
+                url,
+                follow_redirects=True,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": _get_smart_referer(url),
+                    "Accept": "image/*",
+                },
+            )
             if resp.status_code != 200:
                 logger.warning("Failed to download image %s: HTTP %d", url, resp.status_code)
                 return None
@@ -1008,10 +1021,10 @@ async def download_video_to_disk(
     โดยตรง พร้อมอัปเดตค่า hashlib.sha256() ทีละ chunk ไปพร้อมกัน.
     หากยอดรวมไบต์เกิน max_size_mb ให้ตัดการเชื่อมต่อและลบไฟล์ทิ้งทันที.
 
-    คืนค่า (temp_file_path, sha256_hash) หรือ None ถ้าล้มเหลว / เกินขนาด / ไม่ใช่ Discord CDN.
+    คืนค่า (temp_file_path, sha256_hash) หรือ None ถ้าล้มเหลว / เกินขนาด / URL ปลอดภัยไม่ผ่าน.
     """
-    if not _is_discord_cdn_url(url):
-        logger.warning("Blocked non-Discord-CDN video URL (Anti-SSRF): %s", url)
+    if not await _validate_url_no_ssrf(url):
+        logger.warning("Blocked private/reserved IP video URL (Anti-SSRF): %s", url)
         return None
 
     max_size_bytes = max_size_mb * 1024 * 1024
@@ -1022,7 +1035,15 @@ async def download_video_to_disk(
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(url, follow_redirects=True)
+            resp = await client.get(
+                url,
+                follow_redirects=True,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": _get_smart_referer(url),
+                    "Accept": "video/*",
+                },
+            )
             if resp.status_code != 200:
                 logger.warning("Failed to download video %s: HTTP %d", url, resp.status_code)
                 return None
@@ -1125,6 +1146,7 @@ def process_video_on_disk(temp_path: str) -> Tuple[str, float, float, Optional[s
     max_nsfw = 0.0
     max_nsfl = 0.0
     short_circuited = False
+    storyboard_b64: Optional[str] = None
     frame_scores: List[Tuple[int, float, float, bytes]] = []  # (idx, nsfl, nsfw, frame_bytes)
 
     cap = cv2.VideoCapture(temp_path)

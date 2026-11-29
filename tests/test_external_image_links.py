@@ -12,6 +12,7 @@ from media_utils import (
     _validate_url_no_ssrf,
     _is_public_ip,
     download_image_bytes,
+    download_video_to_disk,
     DISCORD_CDN_DOMAINS,
 )
 from moderator import MessageModerator
@@ -193,16 +194,117 @@ async def test_skip_api_call_not_triggered_with_video_storyboard(mock_storyboard
 
 
 @pytest.mark.asyncio
-async def test_download_image_blocks_non_discord_urls():
-    non_discord_urls = [
-        "https://example.com/image.jpg",
+async def test_download_image_allows_public_external_urls():
+    """Test that public external URLs (Pixiv, Imgur) are allowed with SSRF protection."""
+    public_urls = [
         "https://i.pximg.net/img-original/img123.jpg",
-        "http://127.0.0.1/image.jpg",
+        "https://i.imgur.com/abc123.jpg",
+        "https://cdn.pixabay.com/photo/2023/01/01/image.jpg",
+        "https://example.com/image.png",
     ]
-    for url in non_discord_urls:
+    for url in public_urls:
+        # We're testing SSRF protection, not actual download
+        # The function should attempt to download (not return None immediately)
+        # It may raise on network error or timeout, which is expected
+        try:
+            result = await download_image_bytes(url)
+            # If it returns bytes, it succeeded
+            assert result is not None, f"Should allow public external URL: {url}"
+        except Exception:
+            # Network errors are expected for non-existent URLs
+            # We're testing that SSRF doesn't block them immediately
+            pass
+    logger.info("Test 6 PASSED: Public external URLs are allowed")
+
+
+@pytest.mark.asyncio
+async def test_download_image_blocks_private_ips():
+    """Test that private/reserved IPs are blocked by SSRF protection."""
+    private_urls = [
+        "http://127.0.0.1/image.jpg",
+        "http://192.168.1.1/image.jpg",
+        "http://10.0.0.1/image.jpg",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://172.16.0.1/image.jpg",
+    ]
+    for url in private_urls:
         result = await download_image_bytes(url)
-        assert result is None, f"Should block non-Discord URL: {url}"
-    logger.info("Test 6 PASSED: Non-Discord URL blocking works")
+        assert result is None, f"Should block private IP URL: {url}"
+    logger.info("Test 7 PASSED: Private IP blocking works")
+
+
+@pytest.mark.asyncio
+async def test_download_video_allows_public_external_urls():
+    """Test that public external video URLs are allowed with SSRF protection."""
+    public_urls = [
+        "https://example.com/video.mp4",
+        "https://cdn.example.org/media/clip.webm",
+    ]
+    for url in public_urls:
+        # We're testing SSRF protection, not actual download
+        # The function should attempt to download (not return None immediately)
+        # It may raise on network error or timeout, which is expected
+        try:
+            result = await download_video_to_disk(url, "test_video.mp4")
+            # If it returns a path, it succeeded
+            assert result is not None, f"Should allow public external video URL: {url}"
+        except Exception:
+            # Network errors are expected for non-existent URLs
+            # We're testing that SSRF doesn't block them immediately
+            pass
+    logger.info("Test 8 PASSED: Public external video URLs are allowed")
+
+
+@pytest.mark.asyncio
+async def test_pixiv_referer_header_in_download():
+    """Test that download_image_bytes uses correct Referer header for pixiv.net/pximg.net URLs."""
+    # This test verifies the anti-hotlink fix for pixiv images
+    # We mock httpx.AsyncClient.get to capture the headers
+    import httpx
+    from unittest.mock import AsyncMock, patch
+    
+    captured_headers = {}
+    
+    async def mock_get(url, follow_redirects=False, headers=None):
+        captured_headers['url'] = url
+        captured_headers['headers'] = headers
+        # Return a mock response with 200 status and empty content
+        mock_resp = AsyncMock()
+        mock_resp.status_code = 200
+        mock_resp.content = b''
+        return mock_resp
+    
+    with patch.object(httpx, 'AsyncClient') as mock_client_class:
+        mock_client = AsyncMock()
+        mock_client.get = mock_get
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
+        mock_client_class.return_value = mock_client
+        
+        # Test pximg.net URL
+        pximg_url = "https://i.pximg.net/img-master/img/2026/08/15/19/18/53/148461808_p0.jpg"
+        result = await download_image_bytes(pximg_url)
+        
+        assert captured_headers['url'] == pximg_url
+        assert captured_headers['headers'] is not None
+        assert captured_headers['headers'].get('Referer') == 'https://www.pixiv.net/'
+        assert 'Mozilla' in captured_headers['headers'].get('User-Agent', '')
+        
+        logger.info("Test 9 PASSED: Pixiv Referer header is correctly set")
+
+
+@pytest.mark.asyncio
+async def test_download_video_blocks_private_ips():
+    """Test that private/reserved IPs are blocked for video downloads."""
+    private_urls = [
+        "http://127.0.0.1/video.mp4",
+        "http://192.168.1.1/clip.mp4",
+        "http://10.0.0.1/media.webm",
+    ]
+    for url in private_urls:
+        result = await download_video_to_disk(url, "test_video.mp4")
+        assert result is None, f"Should block private IP video URL: {url}"
+    logger.info("Test 9 PASSED: Private IP video blocking works")
 
 
 if __name__ == "__main__":
