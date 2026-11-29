@@ -1643,8 +1643,21 @@ class MessageModerator:
                 from container import create_container_view
 
                 dm_view = create_container_view(dm_container)
-                dm_view.add_item(AppealSubmitButton(offense_id).item)
-                dm_delivered = await message.author.send(view=dm_view)
+                # LayoutView จะไม่ห่อปุ่มให้อัตโนมัติ — ต้องใส่ ActionRow (type=1)
+                # เพื่อไม่ให้ Button (type=2) โผล่ชั้นบนสุดของ Payload (Discord 50035)
+                dm_view.add_item(
+                    discord.ui.ActionRow(AppealSubmitButton(offense_id).item)
+                )
+                try:
+                    dm_delivered = await message.author.send(view=dm_view)
+                except (discord.Forbidden, discord.HTTPException) as exc:
+                    logger.warning(
+                        "Could not send appeal DM to user %s (%s): %s",
+                        message.author.id,
+                        message.author.name,
+                        exc,
+                    )
+                    dm_delivered = False
             else:
                 dm_delivered = await send_user_dm(message.author, dm_container)
 

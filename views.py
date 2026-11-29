@@ -184,8 +184,11 @@ class AppealReasonModal(discord.ui.Modal, title="ยื่นอุทธรณ�
             footer_text=f"Case #{self.case_id} • Appeal System • รอแอดมินพิจารณา",
         )
         view = create_container_view(container)
-        view.add_item(approve_button.item)
-        view.add_item(reject_button.item)
+        # LayoutView จะไม่ห่อปุ่มให้อัตโนมัติ — ต้องใส่ปุ่มทั้งสองไว้ใน ActionRow เดียว
+        # เพื่อไม่ให้ Button (type=2) โผล่ชั้นบนสุดของ Payload (Discord 50035)
+        view.add_item(
+            discord.ui.ActionRow(approve_button.item, reject_button.item)
+        )
 
         try:
             await mod_channel.send(embed=embed, view=view)

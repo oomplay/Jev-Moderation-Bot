@@ -88,6 +88,73 @@ async def test_mod_log_action_view_with_container():
     assert len(comps[1]["components"]) == 2  # Pardon and Ban buttons
 
 
+# ---------------------------------------------------------------------------
+# Helpers + regression tests: Components v2 action-row wrapping
+# ---------------------------------------------------------------------------
+
+# Discord allows ONLY these component types at the top level of a message payload.
+_TOP_LEVEL_TYPES = {1, 9, 10, 12, 13, 14, 17}
+
+
+def _assert_valid_top_level_payload(view) -> list:
+    """ยืนยันว่า to_components() ที่ชั้นบนสุดไม่มี Button (type=2) เล็ดลอดออกมา.
+
+    กลับเป็น list ของ dict components เพื่อใช้ assert ต่อได้
+    """
+    assert isinstance(view, discord.ui.LayoutView)
+    comps = view.to_components()
+    assert comps, "View must serialize to a non-empty payload"
+    for c in comps:
+        kind = c.get("type")
+        assert kind in _TOP_LEVEL_TYPES, (
+            f"Invalid top-level component type {kind}. Button (type=2) must be "
+            f"wrapped inside an ActionRow (type=1). Payload: {c}"
+        )
+    return comps
+
+
+def test_appeal_dm_view_valid_payload_no_leaked_button():
+    """DM แจ้งเตือน+ปุ่ม Appeal: ทุก item ชั้นนอกสุดต้องเป็น type ในชุดที่ Discord รับ
+    (ต้องไม่มี type=2 โผล่ชั้นบนสุด = ปุ่มห่อด้วย ActionRow แล้ว)."""
+    from views import AppealSubmitButton
+
+    container = create_container(body="คุณถูกลงโทษ", accent_color=0xED4245)
+    dm_view = create_container_view(container)
+    dm_view.add_item(discord.ui.ActionRow(AppealSubmitButton(999).item))
+    comps = _assert_valid_top_level_payload(dm_view)
+    # Container + ActionRow (button inside)
+    assert [c["type"] for c in comps] == [17, 1]
+    assert comps[1]["components"][0]["type"] == 2  # button inside the row
+    assert comps[1]["components"][0]["custom_id"] == "appeal:submit:999"
+
+
+def test_appeal_modlog_view_valid_payload_no_leaked_button():
+    """การ์ดอุทธรณ์ในห้อง mod-log (ปุ่มอนุมัติ/ปฏิเสธ): ต้องห่อทั้งสองไว้ใน ActionRow เดียว."""
+    from views import AppealApproveButton, AppealRejectButton
+
+    container = create_container(body="คำร้องอุทธรณ์", accent_color=0x5865F2)
+    view = create_container_view(container)
+    approve = AppealApproveButton(123)
+    reject = AppealRejectButton(123)
+    view.add_item(discord.ui.ActionRow(approve.item, reject.item))
+    comps = _assert_valid_top_level_payload(view)
+    assert [c["type"] for c in comps] == [17, 1]
+    inner = comps[1]["components"]
+    assert [i["type"] for i in inner] == [2, 2]
+    assert inner[0]["custom_id"].startswith("appeal:approve:")
+    assert inner[1]["custom_id"].startswith("appeal:reject:")
+
+
+def test_mod_log_action_view_valid_payload_no_leaked_button():
+    """ModLogActionView (Pardon/Ban): ต้องห่อปุ่มใน ActionRow เช่นกัน."""
+    container = create_container(body="Alert", accent_color=0xED4245)
+    view = ModLogActionView(offense_id=7, user_id=1, guild_id=2, container=container)
+    comps = _assert_valid_top_level_payload(view)
+    assert [c["type"] for c in comps] == [17, 1]
+    inner = [i["type"] for i in comps[1]["components"]]
+    assert inner == [2, 2]
+
+
 @pytest.mark.asyncio
 async def test_sampled_messages_pagination_view():
     sample_msgs = [
