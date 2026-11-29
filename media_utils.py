@@ -1923,6 +1923,8 @@ async def extract_urls_from_message(message) -> List[str]:
         for url in matches[:3]:
             # ลบปีกกา {} ที่อาจซ่อนพรีวิว
             url = url.strip("{}")
+            # ลบเครื่องหมายปิดท้าย Markdown link: ), ], >, "
+            url = url.rstrip(")]>\"'"  )
             if url and urlparse(url).scheme in ("http", "https"):
                 urls.append(url)
     except Exception as exc:

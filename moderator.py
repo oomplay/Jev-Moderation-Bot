@@ -1457,7 +1457,12 @@ class MessageModerator:
             # (sticker URLs go through the same image OCR+NSFW pipeline)
 
         # 4. Local pre-filter: safe short content never calls API (saves quota)
-        if message.content.strip() and _is_locally_safe_content(message.content):
+        # IRON RULE: Never skip when message has attachments, embeds, stickers, or URLs
+        has_attachments = bool(message.attachments)
+        has_embeds = bool(message.embeds)
+        has_stickers = bool(getattr(message, "stickers", None))
+        has_url = "http://" in (message.content or "") or "https://" in (message.content or "")
+        if message.content.strip() and _is_locally_safe_content(message.content) and not has_attachments and not has_embeds and not has_stickers and not has_url:
             logger.debug(
                 "Skip API call — locally safe content: %r", message.content[:80]
             )
