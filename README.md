@@ -27,6 +27,9 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | **Offense Decay & Appeal (Phase 3)** | Automatic offense expiration after N days of good behavior; persistent DM appeal system with DynamicItem buttons (RAM = 0 KB) that works across bot restarts |
 | **Admin Slash Commands (Phase 4)** | `/warnings`, `/clear-warnings`, `/ignore-channel`, `/block-domain` for live server configuration without restart |
 | **Nickname Guard (Phase 4)** | Checks nicknames on join/update using Local URL Guard + LRU cache + LLM politeness check; auto-resets to fallback name |
+| **NSFL/Gross Moderation (Phase 6)** | NSFL score thresholds trigger tier actions (0.30 → Tier 2 IMPOLITE, 0.50 → Tier 1 SEVERE_TOXIC); enforced in ALL channels including 18+ |
+| **18+ Channel Rule (Phase 6)** | NSFW detection skipped in age-restricted channels; NSFL still enforced; text moderation unchanged |
+| **Vision Fallback (Phase 6)** | Graceful handling of Vision API errors (400/415/422/timeout); falls back to text-only moderation |
 
 ---
 
@@ -571,6 +574,34 @@ Tests cover:
 - **DB Retention Cleanup**: deletes old messages, preserves Pardon feedback & offenses
 - **Think-tag parsing**: model responses with `<think>` blocks parsed correctly
 - **Empty content fallback**: empty/unparseable JSON falls to provider 2 (no silent POLITE 0.00)
+- **Phase 6 NSFL Tier Decisions**: NSFL score thresholds trigger correct tier actions (0.30 → Tier 2 IMPOLITE, 0.50 → Tier 1 SEVERE_TOXIC)
+- **Phase 6 18+ Channel Rule**: NSFW detection skipped in age-restricted channels, NSFL still enforced
+- **Phase 6 Vision Fallback**: Graceful handling of Vision API errors (400/415/422/timeout) with text-only retry
+
+### Phase 6: NSFL/Gross Moderation + Vision Fallback
+
+Phase 6 introduces NSFL (Gore & Disgusting) image detection, 18+ channel rules, and Vision API fallback:
+
+| Feature | Description |
+| :--- | :--- |
+| **NSFL Tier Decisions** | NSFL score >= 0.30 → Tier 2 IMPOLITE (blood/gore visible); >= 0.50 → Tier 1 SEVERE_TOXIC (severe gore/corpse) |
+| **18+ Channel Rule** | NSFW detection skipped in age-restricted channels when `ALLOW_NSFW_IN_AGE_RESTRICTED=true`; NSFL still enforced |
+| **Vision Fallback** | Vision API errors (400/415/422/timeout) caught gracefully; system falls back to text-only moderation |
+| **NSFL Enforced Everywhere** | NSFL images must be deleted in ALL channels, including 18+ channels (zero exceptions) |
+
+**NSFL Thresholds:**
+```env
+NSFL_SUGGESTIVE_THRESHOLD=0.30  # Blood/gore visible -> Tier 2 IMPOLITE
+NSFL_SEVERE_THRESHOLD=0.50      # Severe gore/corpse -> Tier 1 SEVERE_TOXIC
+```
+
+**Vision Settings:**
+```env
+VISION_GROSS_CHECK_ENABLED=true   # Enable Vision API gross check
+VISION_API_MODEL=                  # Use provider's default Vision model (or specify)
+VISION_MAX_IMAGE_DIM=384          # Downscale images to 384px before Vision API call
+CUSTOM_API_VISION_TIMEOUT=20.0    # Vision API request timeout (seconds)
+```
 
 ---
 

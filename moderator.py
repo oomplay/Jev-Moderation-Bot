@@ -32,10 +32,15 @@ from config import (
     NSFW_THRESHOLD,
     NSFW_SEVERE_THRESHOLD,
     NSFW_GRAY_ZONE_LOW,
+    NSFL_SUGGESTIVE_THRESHOLD,
+    NSFL_SEVERE_THRESHOLD,
     OFFENSE_DECAY_DAYS,
     STICKER_MODERATION_ENABLED,
     VIDEO_MODERATION_ENABLED,
     VIDEO_SAMPLE_FRAMES,
+    VISION_GROSS_CHECK_ENABLED,
+    VISION_API_MODEL,
+    VISION_MAX_IMAGE_DIM,
 )
 import config as _config
 from database import Database, GuildSettings, db_instance
@@ -44,6 +49,8 @@ from media_utils import (
     extract_video_from_message,
     extract_sticker_names,
     _init_media_temp_dir,
+    download_image_bytes,
+    _image_bytes_to_thumbnail_data_uri,
 )
 from views import AppealSubmitButton
 from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
@@ -879,23 +886,21 @@ class MessageModerator:
         self,
         message: discord.Message,
         settings: GuildSettings,
-        precomputed_ocr_results: Optional[List[Tuple[str, float]]] = None,
+        precomputed_ocr_results: Optional[List[Tuple[str, float, float]]] = None,
         sticker_names: Optional[List[str]] = None,
         video_ocr_text: Optional[str] = None,
-    ) -> Tuple[Optional[TypeSafeEvaluationResponse], Optional[str], Optional[List[str]], float]:
+        vision_images: Optional[List[str]] = None,
+    ) -> Tuple[Optional[TypeSafeEvaluationResponse], Optional[str], Optional[List[str]], float, float]:
         """Call TypeSafe Jev System One with dynamic in-context precedents.
 
-        Returns (response, state_summary, ocr_texts, max_unsafe_score) where
-        ocr_texts is a list of OCR-extracted text strings and max_unsafe_score is
-        the max P(NSFW)+P(NSFL) across all images (0.0 = clean).
-
+        Returns (response, state_summary, ocr_texts, max_nsfw_score, max_nsfl_score).
         If precomputed_ocr_results is provided (from handle_message), reuses it
         instead of calling extract_media_from_message again (avoids duplicate downloads).
         """
         recent_false_flags = await self.db.get_recent_false_flags(message.guild.id, limit=5)
 
         # Use precomputed OCR results if available (from handle_message), otherwise extract
-        ocr_results: Optional[List[Tuple[str, float]]] = precomputed_ocr_results
+        ocr_results: Optional[List[Tuple[str, float, float]]] = precomputed_ocr_results
         if ocr_results is None and self.enable_image_moderation:
             ocr_results = await extract_media_from_message(
                 message,
@@ -905,33 +910,46 @@ class MessageModerator:
                 user_id=message.author.id,
             )
 
-        # Combine all OCR text and take max NSFW unsafe_score across images
+        # Combine all OCR text and take max NSFW/NSFL scores across images
         combined_ocr_text = ""
-        max_unsafe_score = 0.0
+        max_nsfw_score = 0.0
+        max_nsfl_score = 0.0
         if ocr_results:
-            combined_ocr_text = " ".join(t for t, _ in ocr_results if t).strip()
-            max_unsafe_score = max((u for _, u in ocr_results), default=0.0)
+            combined_ocr_text = " ".join(t for t, _, _ in ocr_results if t).strip()
+            max_nsfw_score = max((n for _, n, _ in ocr_results), default=0.0)
+            max_nsfl_score = max((f for _, _, f in ocr_results), default=0.0)
 
-        # Log NSFW score for terminal visibility
-        if max_unsafe_score > 0:
+        # Log NSFW/NSFL score for terminal visibility (separated per category)
+        if max_nsfw_score > 0:
             logger.info(
                 "NSFW unsafe_score: %.4f (threshold=%.2f) for message %s in guild %s",
-                max_unsafe_score,
+                max_nsfw_score,
                 NSFW_THRESHOLD,
                 message.id,
                 message.guild.id if message.guild else "DM",
             )
-
-        # Skip API call ONLY if: no text, no OCR text, AND unsafe_score < gray zone low (clean image)
-        if not message.content.strip() and not combined_ocr_text and max_unsafe_score < NSFW_GRAY_ZONE_LOW:
+        if max_nsfl_score > 0:
             logger.info(
-                "Skip API call — clean image (unsafe_score=%.4f < %.2f) and no text for message %s in guild %s",
-                max_unsafe_score,
+                "NSFL gross_score: %.4f (suggestive=%.2f, severe=%.2f) for message %s in guild %s",
+                max_nsfl_score,
+                NSFL_SUGGESTIVE_THRESHOLD,
+                NSFL_SEVERE_THRESHOLD,
+                message.id,
+                message.guild.id if message.guild else "DM",
+            )
+
+        # Skip API call ONLY if: no text, no OCR text, AND both scores < gray zone low (clean image)
+        if not message.content.strip() and not combined_ocr_text \
+                and max_nsfw_score < NSFW_GRAY_ZONE_LOW and max_nsfl_score < NSFW_GRAY_ZONE_LOW:
+            logger.info(
+                "Skip API call — clean image (nsfw=%.4f nsfl=%.4f < %.2f) and no text for message %s in guild %s",
+                max_nsfw_score,
+                max_nsfl_score,
                 NSFW_GRAY_ZONE_LOW,
                 message.id,
                 message.guild.id if message.guild else "DM",
             )
-            return None, "", []
+            return None, "", [], max_nsfw_score, max_nsfl_score
 
         # Extract embed text (title/description from link previews) for AI evaluation
         embed_text = _extract_embed_text(message)
@@ -986,8 +1004,56 @@ class MessageModerator:
             model=target_model,
         )
         # ocr_texts = list of OCR text strings (from tuples)
-        ocr_texts = [t for t, _ in ocr_results] if ocr_results else []
-        return response, state_summary, ocr_texts, max_unsafe_score
+        ocr_texts = [t for t, _, _ in ocr_results] if ocr_results else []
+        return response, state_summary, ocr_texts, max_nsfw_score, max_nsfl_score
+
+    async def _collect_vision_uris(self, message: discord.Message) -> List[str]:
+        """รวบรวม base64 thumbnail data URIs ของภาพในข้อความสำหรับ Thumbnail Vision Check.
+
+        ดาวน์โหลดเฉพาะภาพจาก Discord CDN (Anti-SSRF filter ภายใน download_image_bytes),
+        ย่อเป็น ≤ VISION_MAX_IMAGE_DIM (384px) JPEG quality=70 แล้วแปลงเป็น data URI.
+        เก็บเฉพาะภาพจริง (ไม่ใช่ video/Lottie).
+        """
+        if not VISION_GROSS_CHECK_ENABLED:
+            return []
+        uris: List[str] = []
+        candidates: List[str] = []
+
+        # image attachments
+        for att in getattr(message, "attachments", []) or []:
+            filename = getattr(att, "filename", "") or ""
+            ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+            if ext in {"png", "jpg", "jpeg", "webp", "gif"}:
+                url = getattr(att, "url", None)
+                if url:
+                    candidates.append(url)
+
+        # embed images (proxy_url preferred)
+        for embed in getattr(message, "embeds", []) or []:
+            img = getattr(embed, "image", None)
+            url = None
+            if img:
+                url = getattr(img, "proxy_url", None) or getattr(img, "url", None)
+            if not url:
+                url = getattr(embed, "url", None)
+            if url and url.lower().rsplit(".", 1)[-1] in {"png", "jpg", "jpeg", "webp", "gif"}:
+                candidates.append(url)
+
+        seen: set = set()
+        for url in candidates:
+            if url in seen or len(uris) > 3:
+                break
+            seen.add(url)
+            try:
+                image_bytes = await download_image_bytes(url, timeout=5.0, max_size=self.max_image_file_size)
+                if not image_bytes:
+                    continue
+                uri = _image_bytes_to_thumbnail_data_uri(image_bytes, VISION_MAX_IMAGE_DIM, 70)
+                if uri:
+                    uris.append(uri)
+            except Exception as exc:
+                logger.debug("Vision thumbnail collect failed for %s: %s", url, exc)
+        return uris
 
     async def _execute_url_block_action(
         self,
@@ -1198,7 +1264,9 @@ class MessageModerator:
         state_summary = ""
         ocr_texts: Optional[List[str]] = []
         max_unsafe_score = 0.0
-        video_ocr_results: Optional[List[Tuple[str, float]]] = None
+        max_nsfw_score = 0.0
+        max_nsfl_score = 0.0
+        video_ocr_results: Optional[List[Tuple[str, float, float]]] = None
         sticker_names: List[str] = []
 
         has_text = False
@@ -1318,10 +1386,11 @@ class MessageModerator:
                 user_id=message.author.id,
             )
             if video_ocr_results:
-                combined_video_text = " ".join(t for t, _ in video_ocr_results if t).strip()
-                max_video_unsafe = max((u for _, u in video_ocr_results), default=0.0)
-                if max_video_unsafe > max_unsafe_score:
-                    max_unsafe_score = max_video_unsafe
+                combined_video_text = " ".join(t for t, _, _ in video_ocr_results if t).strip()
+                for _, nf, fl in video_ocr_results:
+                    max_nsfw_score = max(max_nsfw_score, nf)
+                    max_nsfl_score = max(max_nsfl_score, fl)
+                max_unsafe_score = max(max_nsfw_score, max_nsfl_score)
                 if combined_video_text:
                     ocr_texts = ocr_texts or []
                     ocr_texts.append(combined_video_text)
@@ -1340,8 +1409,9 @@ class MessageModerator:
             return False
 
         # ------------------------------------------------------------------
-        # Age-Restricted NSFW bypass: if channel is 18+ and ALLOW_NSFW_IN_AGE_RESTRICTED,
-        # skip NSFW image detection (URL guard + text moderation still apply).
+        # Age-Restricted 18+ bypass — ข้ามได้เฉพาะ nsfw_score เท่านั้น
+        # ห้ามข้าม nsfl_score และภาพอุจาดตาเด็ดขาด (กฏเหล็ก: ภาพเลือด/ศพ/สิ่งปฏิกูล
+        # ต้องถูกลบทุกห้องรวมถึงห้อง 18+).
         # ------------------------------------------------------------------
         skip_nsfw = False
         if _config.ALLOW_NSFW_IN_AGE_RESTRICTED:
@@ -1349,18 +1419,21 @@ class MessageModerator:
                 if getattr(message.channel, "is_nsfw", lambda: False)():
                     skip_nsfw = True
                     logger.info(
-                        "NSFW detection bypassed for age-restricted channel %s",
+                        "NSFW detection SCORE bypassed for age-restricted channel %s "
+                        "(NSFL/gore still enforced)",
                         message.channel.id,
                     )
             except Exception:
                 pass
 
         # ------------------------------------------------------------------
-        # Extract OCR + NSFW FIRST (before LLM) so we can skip LLM entirely
-        # when NSFW threshold is exceeded — ZERO LLM HTTP requests in that case.
+        # Extract OCR + NSFW/NSFL FIRST (before LLM) so we can skip LLM entirely
+        # when NSFL/NSFW threshold is exceeded — ZERO LLM HTTP requests in that case.
+        # สแกนภาพเสมอ (ทั้งภาพและวิดีโอ) แม้ในห้อง 18+ — การข้าม nsfw_score ทำที่ขั้น
+        # ตัดสินใจ (step ด้านล่าง) ไม่ใช่ข้ามการสแกน.
         # ------------------------------------------------------------------
-        ocr_results: Optional[List[Tuple[str, float]]] = None
-        if self.enable_image_moderation and not skip_nsfw:
+        ocr_results: Optional[List[Tuple[str, float, float]]] = None
+        if self.enable_image_moderation:
             ocr_results = await extract_media_from_message(
                 message,
                 max_images=self.max_images_per_message,
@@ -1369,27 +1442,46 @@ class MessageModerator:
                 user_id=message.author.id,
             )
 
-        # Combine all OCR text and take max NSFW unsafe_score across images
+        # Combine all OCR text and take max NSFW/NSFL scores across images
         combined_ocr_text = ""
         if ocr_results:
-            combined_ocr_text = " ".join(t for t, _ in ocr_results if t).strip()
-            max_unsafe_score = max((u for _, u in ocr_results), default=0.0)
+            combined_ocr_text = " ".join(t for t, _, _ in ocr_results if t).strip()
+            for _, nfw, nfl in ocr_results:
+                max_nsfw_score = max(max_nsfw_score, nfw)
+                max_nsfl_score = max(max_nsfl_score, nfl)
+            max_unsafe_score = max(max_nsfw_score, max_nsfl_score)
 
         # Log NSFW score for terminal visibility
-        if max_unsafe_score > 0:
+        if max_nsfw_score > 0:
             logger.info(
                 "NSFW unsafe_score: %.4f (threshold=%.2f) for message %s in guild %s",
-                max_unsafe_score,
+                max_nsfw_score,
                 NSFW_THRESHOLD,
                 message.id,
                 guild.id if guild else "DM",
             )
-
-        # Skip API call ONLY if: no text, no OCR text, AND unsafe_score < gray zone low (clean image)
-        if not message.content.strip() and not combined_ocr_text and max_unsafe_score < NSFW_GRAY_ZONE_LOW:
+        if max_nsfl_score > 0:
             logger.info(
-                "Skip API call — clean image (unsafe_score=%.4f < %.2f) and no text for message %s in guild %s",
-                max_unsafe_score,
+                "NSFL gross_score: %.4f (suggestive=%.2f, severe=%.2f) for message %s in guild %s",
+                max_nsfl_score,
+                NSFL_SUGGESTIVE_THRESHOLD,
+                NSFL_SEVERE_THRESHOLD,
+                message.id,
+                guild.id if guild else "DM",
+            )
+
+        # ห้อง 18+: ล้าง nsfw_score ออก (ตั้งเป็น 0) แต่คง nsfl_score ไว้ จึงจัดการ
+        # ได้ใน tier decision ด้านล่างโดยไม่ต้องแยก branch (NSFL ยังทำงานเต็มรูปแบบ).
+        effective_nsfw = max_nsfw_score if not skip_nsfw else 0.0
+
+        # Skip API call ONLY if: no text, no OCR text, AND NSFW < gray zone low
+        # (considering skip_nsfw) AND NSFL < gray zone low — clean image.
+        if not message.content.strip() and not combined_ocr_text \
+                and effective_nsfw < NSFW_GRAY_ZONE_LOW and max_nsfl_score < NSFW_GRAY_ZONE_LOW:
+            logger.info(
+                "Skip API call — clean image (nsfw=%.4f nsfl=%.4f < %.2f) and no text for message %s in guild %s",
+                effective_nsfw,
+                max_nsfl_score,
                 NSFW_GRAY_ZONE_LOW,
                 message.id,
                 guild.id if guild else "DM",
@@ -1397,30 +1489,70 @@ class MessageModerator:
             return False
 
         # ------------------------------------------------------------------
-        # NSFW Tier Decision — act immediately WITHOUT calling LLM API
+        # NSFL / Gore Tier Decision — ตรวจก่อน NSFW, ทำงานเต็มรูปแบบในทุกห้อง (รวม 18+)
         # ------------------------------------------------------------------
-        if ENABLE_NSFW_DETECTION and max_unsafe_score >= NSFW_THRESHOLD:
-            if max_unsafe_score >= NSFW_SEVERE_THRESHOLD:
+        ns_auto_action = False
+        ns_choice = "POLITE"
+        ns_confidence = 0.0
+        ns_noul = 0.0
+        ns_tier1 = False
+        ns_tier2 = False
+        ns_category = "n/a"
+
+        # --- NSFL (Gore/disgusting) — ตรวจก่อน NSFW, ไม่ถูกข้ามในห้อง 18+ ---
+        if ENABLE_NSFW_DETECTION and max_nsfl_score >= NSFL_SUGGESTIVE_THRESHOLD:
+            ns_category = "NSFL"
+            ns_auto_action = True
+            if max_nsfl_score >= NSFL_SEVERE_THRESHOLD:
                 ns_choice = "SEVERE_TOXIC"
-                ns_confidence = max_unsafe_score
+                ns_confidence = max_nsfl_score
                 ns_noul = 1.0
                 ns_tier1 = True
                 ns_tier2 = False
                 logger.warning(
-                    "NSFW SEVERE (score=%.4f >= %.2f) — auto Tier 1, skipping LLM API",
-                    max_unsafe_score, NSFW_SEVERE_THRESHOLD,
+                    "NSFL SEVERE (nsfl=%.4f >= %.2f) — auto Tier 1 SEVERE_TOXIC, skipping LLM API",
+                    max_nsfl_score, NSFL_SEVERE_THRESHOLD,
                 )
             else:
                 ns_choice = "IMPOLITE"
-                ns_confidence = max_unsafe_score
+                ns_confidence = max_nsfl_score
                 ns_noul = 0.0
                 ns_tier1 = False
                 ns_tier2 = True
                 logger.warning(
-                    "NSFW SUGGESTIVE (score=%.4f >= %.2f) — auto Tier 2, skipping LLM API",
-                    max_unsafe_score, NSFW_THRESHOLD,
+                    "NSFL SUGGESTIVE (nsfl=%.4f >= %.2f) — auto Tier 2 IMPOLITE, skipping LLM API",
+                    max_nsfl_score, NSFL_SUGGESTIVE_THRESHOLD,
+                )
+        elif ENABLE_NSFW_DETECTION and effective_nsfw >= NSFW_THRESHOLD:
+            # --- NSFW — ในห้อง 18+ effective_nsfw ถูกตั้งเป็น 0 แล้ว จึงไม่ทำงาน ---
+            ns_category = "NSFW"
+            ns_auto_action = True
+            if effective_nsfw >= NSFW_SEVERE_THRESHOLD:
+                ns_choice = "SEVERE_TOXIC"
+                ns_confidence = effective_nsfw
+                ns_noul = 1.0
+                ns_tier1 = True
+                ns_tier2 = False
+                logger.warning(
+                    "NSFW SEVERE (nsfw=%.4f >= %.2f) — auto Tier 1, skipping LLM API",
+                    effective_nsfw, NSFW_SEVERE_THRESHOLD,
+                )
+            else:
+                ns_choice = "IMPOLITE"
+                ns_confidence = effective_nsfw
+                ns_noul = 0.0
+                ns_tier1 = False
+                ns_tier2 = True
+                logger.warning(
+                    "NSFW SUGGESTIVE (nsfw=%.4f >= %.2f) — auto Tier 2, skipping LLM API",
+                    effective_nsfw, NSFW_THRESHOLD,
                 )
 
+        # ------------------------------------------------------------------
+        # NSFL/NSFW Tier Decision (auto without LLM API). ns_auto_action ถูกตั้ง
+        # ไว้แล้วจากบล็อก NSFL/NSFW ด้านบน — ใช้ _NsResult marker ต่อลงไป.
+        # ------------------------------------------------------------------
+        if ns_auto_action:
             # Build a minimal response-like object for downstream tier handling
             class _NsResult:
                 choice = ns_choice
@@ -1439,14 +1571,14 @@ class MessageModerator:
             confidence = ns_confidence
             noul = ns_noul
 
-            # Extract embed text for state_summary even in NSFW fast-path
+            # Extract embed text for state_summary even in NSFW/NSFL fast-path
             embed_text = _extract_embed_text(message)
             parts = []
             if embed_text:
                 parts.append(f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {embed_text}")
             if sticker_names:
                 parts.append(f"[สติกเกอร์ที่แนบ]: {', '.join(sticker_names)}")
-            video_text = " ".join(t for t, _ in (video_ocr_results or []) if t).strip()
+            video_text = " ".join(t for t, _, _ in (video_ocr_results or []) if t).strip()
             if video_text:
                 parts.append(f"[ข้อความจากวิดีโอ]: {video_text}")
             if parts:
@@ -1462,14 +1594,20 @@ class MessageModerator:
             # 5. Evaluate with TypeSafe AI inside try/except block
             try:
                 # Combine video OCR text
-                video_ocr_text = " ".join(t for t, _ in (video_ocr_results or []) if t).strip()
+                video_ocr_text = " ".join(t for t, _, _ in (video_ocr_results or []) if t).strip()
+                # Thumbnail Vision Check: เก็บ thumbnail base64 (ถ้าเปิดใช้) เพื่อแนบ
+                # ร่วมกับข้อความในรอบเดียว ตรวจภาพอุจาดตาไร้ตัวอักษรได้โดยไม่เสีย API เบิ้ล
+                vision_images = await self._collect_vision_uris(message)
 
-                response, state_summary, ocr_texts_from_api, _ = await self.evaluate_message(
+                response, state_summary, ocr_texts_from_api, _nsfw_api, _nsfl_api = await self.evaluate_message(
                     message, settings,
                     precomputed_ocr_results=ocr_results,
                     sticker_names=sticker_names,
                     video_ocr_text=video_ocr_text,
+                    vision_images=vision_images,
                 )
+                max_nsfw_score = max(max_nsfw_score, _nsfw_api or 0.0)
+                max_nsfl_score = max(max_nsfl_score, _nsfl_api or 0.0)
                 ocr_texts = ocr_texts_from_api or []
             except Exception as exc:
                 logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
@@ -1483,7 +1621,7 @@ class MessageModerator:
             has_text = bool(message.content and message.content.strip())
             has_ocr_text = bool(ocr_texts and any(t.strip() for t in ocr_texts))
             has_embed_text = bool(_extract_embed_text(message))
-            has_sticker_or_video = bool(sticker_names) or bool(video_ocr_results and any(t.strip() for t, _ in video_ocr_results))
+            has_sticker_or_video = bool(sticker_names) or bool(video_ocr_results and any(t.strip() for t, _, _ in video_ocr_results))
             if not has_text and not has_ocr_text and not has_embed_text and not has_sticker_or_video:
                 return False
 
@@ -1508,12 +1646,13 @@ class MessageModerator:
             is_tier1 = (threat_prob >= settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) or (noul >= settings.tier1_threshold)
             is_tier2 = (settings.tier2_threshold <= threat_prob < settings.tier1_threshold and choice in ["IMPOLITE", "SEVERE_TOXIC"]) and not is_tier1
 
-        # Log AI/NSFW decision for terminal visibility
+        # Log AI/NSFW/NSFL decision for terminal visibility
         ocr_count = sum(1 for t in (ocr_texts or []) if t.strip())
         tier_label = "Tier 1 (High Threat)" if is_tier1 else ("Tier 2 (Medium Threat)" if is_tier2 else "Tier 3 (Allowed)")
+        decision_source = "NSFL" if (ns_category == "NSFL" and _nsfw_auto_action) else ("NSFW" if _nsfw_auto_action else "AI")
         logger.info(
-            "%s Decision | Guild: %s | Channel: #%s | User: %s (%s) | OCR Texts: %d | Choice: %s | Confidence: %.2f | Threat: %.2f | Noul: %.2f | NSFW: %.4f | Result: %s",
-            "NSFW" if _nsfw_auto_action else "AI",
+            "%s Decision | Guild: %s | Channel: #%s | User: %s (%s) | OCR Texts: %d | Choice: %s | Confidence: %.2f | Threat: %.2f | Noul: %.2f | NSFW: %.4f | NSFL: %.4f | Result: %s",
+            decision_source,
             guild.id,
             getattr(message.channel, "name", "unknown"),
             message.author.id,
@@ -1523,7 +1662,8 @@ class MessageModerator:
             confidence,
             threat_prob,
             noul,
-            max_unsafe_score,
+            max_nsfw_score,
+            max_nsfl_score,
             tier_label,
         )
 
@@ -1536,7 +1676,13 @@ class MessageModerator:
 
         # 5. Execute Action: Delete message immediately with Audit Log reason
         tier_label = "Tier 1 (High Threat)" if is_tier1 else "Tier 2 (Medium Threat)"
-        audit_reason = f"TypeSafe AI {tier_label}: {choice} (Threat: {threat_prob:.2f}, Conf: {confidence:.2f}, Noul: {noul:.2f})"
+        if _nsfw_auto_action and ns_category in ("NSFL", "NSFW"):
+            audit_reason = (
+                f"TypeSafe AI {tier_label}: {ns_category} {choice} "
+                f"(score: {max_unsafe_score:.2f}, NSFL: {max_nsfl_score:.2f}, NSFW: {max_nsfw_score:.2f})"
+            )
+        else:
+            audit_reason = f"TypeSafe AI {tier_label}: {choice} (Threat: {threat_prob:.2f}, Conf: {confidence:.2f}, Noul: {noul:.2f})"
         try:
             await message.delete()
             await _mark_message_punished(message.id)
@@ -1580,7 +1726,10 @@ class MessageModerator:
 
         tier_label_thai = "ระดับสูง (ภัยคุกคามมาก)" if is_tier1 else "ระดับกลาง (ภัยคุกคามปานกลาง)"
         if _nsfw_auto_action and not has_text and not has_ocr_text:
-            content_preview = f"รูปภาพไม่เหมาะสม/ล่อแหลม NSFW score: {max_unsafe_score:.2f}"
+            if ns_category == "NSFL":
+                content_preview = f"ภาพสยดสยอง/อุจาดตา (NSFL) score: {max_unsafe_score:.2f} — ต้องถูกลบทุกห้องรวมถึง 18+"
+            else:
+                content_preview = f"รูปภาพไม่เหมาะสม/ล่อแหลม NSFW score: {max_unsafe_score:.2f}"
         elif has_text:
             content_preview = message.content[:200]
         elif has_ocr_text and ocr_texts:
@@ -1592,8 +1741,9 @@ class MessageModerator:
             f"## 🛡️ ข้อความของคุณถูกลบใน {guild.name}\n"
             f"{warning_headline}\n\n"
             f"• **หมวดหมู่การละเมิด**: `{choice}`\n"
-            f"• **ระดับความรุนแรง**: {tier_label_thai}\n\n"
-            f"**ข้อความที่ถูกลบ**:\n```{content_preview}```"
+            f"• **ระดับความรุนแรง**: {tier_label_thai}\n"
+            + (f"• **หมวดภาพ**: `{ns_category}` (ภาพสยดสยอง/อุจาดตา)\n" if ns_category == "NSFL" else "\n")
+            + f"**ข้อความที่ถูกลบ**:\n```{content_preview}```"
         )
         dm_container = create_container(
             body=dm_body,
@@ -1671,7 +1821,10 @@ class MessageModerator:
                 if perms.view_channel and perms.send_messages:
                     dm_status_str = "Delivered ✅" if dm_delivered else "Undelivered (DMs Closed) ❌"
                     if _nsfw_auto_action and not has_text and not has_ocr_text:
-                        clean_content = f"รูปภาพไม่เหมาะสม/ล่อแหลม NSFW score: {max_unsafe_score:.2f}"
+                        if ns_category == "NSFL":
+                            clean_content = f"ภาพสยดสยอง/อุจาดตา (NSFL) score: {max_unsafe_score:.2f} — ต้องถูกลบทุกห้องรวมถึง 18+"
+                        else:
+                            clean_content = f"รูปภาพไม่เหมาะสม/ล่อแหลม NSFW score: {max_unsafe_score:.2f}"
                     elif has_text:
                         clean_content = message.content.replace("```", "")[:500]
                     elif has_ocr_text and ocr_texts:

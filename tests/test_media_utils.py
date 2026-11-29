@@ -30,7 +30,7 @@ from media_utils import (
     ocr_image_bytes,
     ocr_media_bytes,
 )
-from config import NSFW_THRESHOLD
+from config import NSFL_SUGGESTIVE_THRESHOLD, NSFL_SEVERE_THRESHOLD, NSFW_THRESHOLD
 
 
 # ---------------------------------------------------------------------------
@@ -109,7 +109,35 @@ def make_text_image_bytes(
     reason="OpenThai OCR model files not present locally",
 )
 @pytest.mark.asyncio
-async def test_ocr_image_bytes_internal_real_image_reads_thai():
+async def test_image_bytes_to_thumbnail_data_uri_384px():
+    """(ค) ย่อภาพไม่เกิน 384px แปลงเป็น base64 JPEG data URI สำหรับ Vision"""
+    from media_utils import _image_bytes_to_thumbnail_data_uri
+    import base64
+    img = Image.new("RGB", (1000, 600), (128, 128, 128))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    uri = _image_bytes_to_thumbnail_data_uri(buf.getvalue(), max_dim=384, quality=70)
+    assert uri is not None
+    assert uri.startswith("data:image/jpeg;base64,")
+    # decode and check dims
+    header = uri.split(",", 1)[1]
+    img_bytes = base64.b64decode(header)
+    decoded = Image.open(io.BytesIO(img_bytes))
+    assert max(decoded.size) <= 384, f"thumbnail ต้องไม่เกิน 384px ได้ {decoded.size}"
+    # tiny (spec says ~15-25 KB for typical photo)
+    assert len(img_bytes) < 200_000
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_caches_nothing_but_downscales_to_square_limit():
+    """ตรวจว่า _downscale_image_if_needed ใช้ max_dim=384 ผ่าน VISION_MAX_IMAGE_DIM."""
+    from media_utils import _downscale_image_if_needed
+    img = Image.new("RGB", (2000, 800), (0, 0, 0))
+    out = _downscale_image_if_needed(img, 384)
+    assert max(out.size) <= 384
+    ratio = 384 / 2000
+    # height proportional
+    assert out.size == (384, int(800 * ratio))
     """INTEGRATION: สร้างภาพ PNG ของจริง (ข้อความภาษาไทย+อังกฤษ) แล้วสแกนด้วย OpenThai 2.2
     LineOCR จริง (ไม่ Mock engine) — ต้องอ่านข้อความออกมาได้จริง ไม่คืนค่าว่าง และใช้เวลา < 2 วินาที.
 
@@ -120,8 +148,8 @@ async def test_ocr_image_bytes_internal_real_image_reads_thai():
     media_utils._ocr_engine = None  # บังคับให้โหลด LineOCR จริงครั้งแรก
     try:
         start = time.perf_counter()
-        with patch("media_utils._nsfw_predict", new=AsyncMock(return_value=0.0)):
-            text, unsafe = await _ocr_image_bytes_internal(image_bytes)
+        with patch("media_utils._nsfw_predict", new=AsyncMock(return_value=(0.0, 0.0))):
+            text, nsfw, nsfl = await _ocr_image_bytes_internal(image_bytes)
         elapsed = time.perf_counter() - start
 
         assert text is not None
@@ -505,12 +533,12 @@ async def test_nsfw_cache_hit_skips_inference():
     image_bytes = make_static_image_bytes()
     with patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.9)) as mock_get_session:
         # First call
-        score1 = await media_utils._nsfw_predict(image_bytes)
-        assert score1 > 0.5, f"Expected high unsafe score, got {score1}"
+        ns1, fl1 = await media_utils._nsfw_predict(image_bytes)
+        assert ns1 > 0.5 or fl1 > 0.5, f"Expected high score, got nsfw={ns1} nsfl={fl1}"
 
         # Second call — should hit cache
-        score2 = await media_utils._nsfw_predict(image_bytes)
-        assert score2 == score1
+        ns2, fl2 = await media_utils._nsfw_predict(image_bytes)
+        assert (ns2, fl2) == (ns1, fl1)
 
     # เรียก _get_nsfw_session แค่ครั้งเดียว
     assert mock_get_session.call_count == 1
@@ -518,12 +546,12 @@ async def test_nsfw_cache_hit_skips_inference():
 
 @pytest.mark.asyncio
 async def test_nsfw_predict_returns_unsafe_score():
-    """_nsfw_predict คืนค่า P(NSFW) + P(NSFL) รวมกัน"""
+    """_nsfw_predict คืนค่า (nsfw_score, nsfl_score) แยกกัน"""
     image_bytes = make_static_image_bytes()
     with patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.8)):
-        score = await media_utils._nsfw_predict(image_bytes)
-        assert 0.0 <= score <= 1.0
-        assert score > 0.5, f"Expected unsafe score > 0.5, got {score}"
+        ns, fl = await media_utils._nsfw_predict(image_bytes)
+        assert 0.0 <= ns <= 1.0 and 0.0 <= fl <= 1.0
+        assert ns > 0.5 or fl > 0.5, f"Expected high score, got nsfw={ns} nsfl={fl}"
 
 
 @pytest.mark.asyncio
@@ -531,10 +559,11 @@ async def test_ocr_media_bytes_returns_unsafe_score():
     """OCR ได้ข้อความ และคืน unsafe_score ต่ำ (ภาพปลอดภัย → ผ่าน OCR)"""
     image_bytes = make_static_image_bytes()
     with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="ข้อความทดสอบ")), \
-         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=0.2)):
-        text, unsafe = await ocr_media_bytes(image_bytes)
+         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=(0.2, 0.0))):
+        text, nsfw, nsfl = await ocr_media_bytes(image_bytes)
         assert "ข้อความทดสอบ" in text
-        assert 0.0 < unsafe < NSFW_THRESHOLD, f"Expected low unsafe, got {unsafe}"
+        assert 0.0 <= nsfw < NSFW_THRESHOLD, f"Expected low nsfw, got {nsfw}"
+        assert nsfl == 0.0
 
 
 @pytest.mark.asyncio
@@ -544,11 +573,11 @@ async def test_ocr_media_bytes_nsfw_short_circuit_skips_ocr():
     mock_engine = _MockLineEngine(text="ไม่ควรถูกอ่าน")
     mock_engine.calls = []
     with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=mock_engine), \
-         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=0.9)):
-        text, unsafe = await ocr_media_bytes(image_bytes)
-        # NSFW เกินเกณฑ์ → ไม่เสียเวลารัน OCR → ข้อความว่าง แต่ยังส่ง unsafe score กลับ
+         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=(0.9, 0.0))):
+        text, nsfw, nsfl = await ocr_media_bytes(image_bytes)
+        # NSFW เกินเกณฑ์ → ไม่เสียเวลารัน OCR → ข้อความว่าง แต่ยังส่ง nsfw score กลับ
         assert text == ""
-        assert unsafe >= NSFW_THRESHOLD
+        assert nsfw >= NSFW_THRESHOLD
 
 
 @pytest.mark.asyncio
@@ -561,13 +590,13 @@ async def test_extract_media_from_message_returns_unsafe_scores():
 
     with patch("media_utils.download_image_bytes", return_value=make_static_image_bytes()), \
          patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="คำทดสอบ")), \
-         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=0.2)):
+         patch("media_utils._nsfw_predict", new=AsyncMock(return_value=(0.2, 0.0))):
         results = await extract_media_from_message(mock_message, max_images=2, timeout=5.0, max_size=8_388_608)
 
     assert len(results) == 1
-    text, unsafe = results[0]
+    text, nsfw, nsfl = results[0]
     assert "คำทดสอบ" in text
-    assert 0.0 < unsafe < NSFW_THRESHOLD, f"Expected low unsafe, got {unsafe}"
+    assert 0.0 <= nsfw < NSFW_THRESHOLD, f"Expected low nsfw, got {nsfw}"
 
 
 @pytest.mark.asyncio
@@ -578,11 +607,11 @@ async def test_nsfw_high_score_not_skipped():
     image_bytes = make_static_image_bytes()
     with patch("media_utils._get_ocr_engine", new_callable=AsyncMock, return_value=_MockLineEngine(text="")), \
          patch("media_utils._get_nsfw_session", new_callable=AsyncMock, return_value=_MockNsfwSession(unsafe_score=0.9)):
-        text, unsafe = await ocr_media_bytes(image_bytes)
+        text, nsfw, nsfl = await ocr_media_bytes(image_bytes)
         assert text == ""
-        assert unsafe >= 0.60, f"Expected unsafe >= 0.60, got {unsafe}"
+        assert max(nsfw, nsfl) >= 0.60, f"Expected unsafe >= 0.60, got nsfw={nsfw} nsfl={nsfl}"
         # Content with no text but high NSFW should NOT be skipped
-        assert unsafe > 0.35  # Above gray zone low
+        assert max(nsfw, nsfl) > 0.35  # Above gray zone low
 
 
 # ---------------------------------------------------------------------------
@@ -830,7 +859,7 @@ class TestGIFvsStatic:
         log_calls = []
 
         async def mock_ocr_internal(image_bytes):
-            return "", 0.0
+            return "", 0.0, 0.0
 
         with patch("media_utils._ocr_image_bytes_internal", side_effect=mock_ocr_internal), \
              patch("media_utils._ocr_cache_get", return_value=None), \
@@ -1083,18 +1112,62 @@ class TestVideoFrameProcessing:
 
             with patch("cv2.VideoCapture", return_value=MockCap()), \
                  patch("media_utils.ENABLE_NSFW_DETECTION", True), \
-                 patch("media_utils._nsfw_predict_sync", return_value=0.90), \
+                 patch("media_utils._nsfw_predict_sync", return_value=(0.90, 0.0)), \
                  patch("media_utils.NSFW_THRESHOLD", 0.60):
 
-                ocr_text, unsafe_score = process_video_on_disk(temp_path)
+                ocr_text, nsfw, nsfl = process_video_on_disk(temp_path)
 
-                assert unsafe_score >= 0.60, f"ควรตรวจพบ NSFW: {unsafe_score}"
+                assert max(nsfw, nsfl) >= 0.60, f"ควรตรวจพบ NSFW: nsfw={nsfw} nsfl={nsfl}"
                 assert ocr_text == "", "ไม่ควร OCR เมื่อเจอ NSFW แล้วหยุดทันที"
                 # ควรอ่านเฟรมแรกแล้วหยุด (short-circuit) ไม่อ่านเฟรมที่เหลือ
                 assert len(frame_reads) == 1, f"ควรอ่านแค่เฟรมเดียว แต่อ่าน {len(frame_reads)} เฟรม"
         finally:
             import shutil
             shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+async def test_process_video_nsfl_short_circuit_first_frame():
+    """(ก) NSFL: เฟรมแรก nsfl >= NSFL_SUGGESTIVE_THRESHOLD -> หยุดทันที ไม่ OCR"""
+    import tempfile, shutil
+    import numpy as np
+    from media_utils import process_video_on_disk
+    tmpdir = tempfile.mkdtemp()
+    temp_path = f"{tmpdir}/v.mp4"
+    try:
+        with open(temp_path, "wb") as f:
+            f.write(b"x")
+        frame_reads = []
+
+        class MockCap:
+            def isOpened(self):
+                return True
+
+            def get(self, prop):
+                return 5
+
+            def set(self, prop, val):
+                pass
+
+            def read(self):
+                frame_reads.append(1)
+                return True, np.zeros((100, 100, 3), dtype=np.uint8)
+
+            def release(self):
+                pass
+
+        with patch("cv2.VideoCapture", return_value=MockCap()), \
+             patch("media_utils.ENABLE_NSFW_DETECTION", True), \
+             patch("media_utils._nsfw_predict_sync", return_value=(0.0, 0.80)), \
+             patch("media_utils.NSFL_SUGGESTIVE_THRESHOLD", 0.30):
+
+            ocr_text, nsfw, nsfl = process_video_on_disk(temp_path)
+
+            assert nsfl >= 0.30, f"ควรตรวจพบ NSFL: {nsfl}"
+            assert ocr_text == "", "ไม่ควร OCR เมื่อเจอ NSFL แล้วหยุดทันที"
+            assert len(frame_reads) == 1, f"ควรอ่านแค่เฟรมเดียว แต่อ่าน {len(frame_reads)} เฟรม"
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
     @pytest.mark.asyncio
     async def test_process_video_temp_file_always_deleted(self):

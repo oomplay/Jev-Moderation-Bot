@@ -658,7 +658,7 @@ async def test_nsfw_fast_path_unsafe_score_0_80(db: Database):
     msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
     # Mock extract_media_from_message to return (ocr_text="", unsafe_score=0.80)
-    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80)]):
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80, 0.0)]):
         was_moderated = await moderator.handle_message(msg)
 
     # Message should be deleted
@@ -692,7 +692,7 @@ async def test_nsfw_fast_path_sfw_score_below_threshold(db: Database):
     msg.guild.get_channel = MagicMock(return_value=AsyncMock())
 
     # Mock extract_media_from_message to return (ocr_text="", unsafe_score=0.10)
-    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.10)]):
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.10, 0.0)]):
         was_moderated = await moderator.handle_message(msg)
 
     # Message should NOT be deleted (below threshold, no text)
@@ -716,7 +716,7 @@ async def test_nsfw_gray_zone_calls_llm(db: Database):
     msg.guild.get_channel = MagicMock(return_value=AsyncMock())
 
     # Mock extract_media_from_message to return (ocr_text="", unsafe_score=0.50)
-    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.50)]), \
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.50, 0.0)]), \
          patch("moderator.build_state_summary", return_value="test state"):
         client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.95, 0.01))
         was_moderated = await moderator.handle_message(msg)
@@ -756,7 +756,7 @@ async def test_on_message_edit_delayed_embeds_triggers_nsfw(db: Database):
     after.embeds = [MagicMock()]
     after.guild.get_channel = MagicMock(return_value=mod_channel)
 
-    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80)]):
+    with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80, 0.0)]):
         await moderator.handle_message(after)
 
     after.delete.assert_called_once()
@@ -1043,7 +1043,7 @@ async def test_nsfw_in_age_restricted_channel_not_deleted(db: Database):
         msg.channel.is_nsfw = MagicMock(return_value=True)  # Age-restricted
         msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
-        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.95)]):
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.95, 0.0)]):
             result = await moderator.handle_message(msg)
 
         assert result is False  # NOT deleted (NSFW bypassed)
@@ -1083,7 +1083,7 @@ async def test_nsfw_in_normal_channel_still_deleted(db: Database):
         msg.channel.is_nsfw = MagicMock(return_value=False)  # Normal channel
         msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
-        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80)]):
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.80, 0.0)]):
             result = await moderator.handle_message(msg)
 
         assert result is True  # Deleted normally
@@ -1846,7 +1846,7 @@ async def test_ignored_channel_and_age_restricted_logic_intact(db: Database):
         msg_nsfw.channel.is_nsfw = MagicMock(return_value=True)  # อายุจำกัด
         msg_nsfw.guild.get_channel = MagicMock(return_value=mod_channel)
 
-        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.95)]):
+        with patch("moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[("", 0.95, 0.0)]):
             result = await mod.handle_message(msg_nsfw)
 
         assert result is False  # ไม่ถูกลบ (age-restricted bypass)
@@ -1898,7 +1898,7 @@ async def test_video_nsfw_triggers_moderation_no_llm_api(db: Database):
         msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
         with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("ข้อความในวิดีโอ", 0.85)]):
+                   return_value=[("ข้อความในวิดีโอ", 0.85, 0.0)]):
             was_moderated = await mod.handle_message(msg)
 
         assert was_moderated is True
@@ -1945,7 +1945,7 @@ async def test_video_clean_no_nsfw_allows_through(db: Database):
         msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
         with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("", 0.10)]):
+                   return_value=[("", 0.10, 0.0)]):
             was_moderated = await mod.handle_message(msg)
 
         assert was_moderated is False
@@ -2036,7 +2036,7 @@ async def test_video_ocr_text_in_state_summary(db: Database):
         msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
         with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("คำด่าที่พบในวิดีโอ", 0.10)]):
+                   return_value=[("คำด่าที่พบในวิดีโอ", 0.10, 0.0)]):
             was_moderated = await mod.handle_message(msg)
 
         assert was_moderated is False

@@ -339,11 +339,16 @@ class AsyncTypeSafe:
     # Core evaluate with multi-provider fallback + Circuit Breaker
     # ------------------------------------------------------------------
 
+    # Providers known NOT to support vision (image_url) — cached so we resend
+    # text-only without hammering them again on the same image (Graceful Vision Fallback).
+    _providers_no_vision: set = set()
+
     async def evaluate(
         self,
         state: Union[str, Dict[str, Any], List[Any]],
         questions: List[Union[Choice, Noul]],
         model: Optional[str] = None,
+        vision_images: Optional[List[str]] = None,
     ) -> TypeSafeEvaluationResponse:
         """Evaluate a state string or structured object against a list of questions.
 
@@ -358,6 +363,10 @@ class AsyncTypeSafe:
             state: Text content to evaluate (may include OCR-extracted text from images).
             questions: List of Choice or Noul questions.
             model: Optional model override.
+            vision_images: Optional list of base64 `data:image/...;base64,...` URIs to
+                attach to the user message (multimodal). When a provider refuses
+                images (400/415/422 or "image_url not supported"), Graceful Vision
+                Fallback resends text-only for the same provider without crashing.
         """
         target_model = model or self.model
 
@@ -368,6 +377,8 @@ class AsyncTypeSafe:
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ]
+        messages_to_send = messages
+        use_vision = bool(vision_images)
 
         # Strict Global Circuit Breaker: if ALL providers are on cooldown,
         # short-circuit with fail-open and make ZERO HTTP requests.
@@ -405,6 +416,16 @@ class AsyncTypeSafe:
                 tried_names.add(provider.name)
                 attempts += 1
 
+                # Decide messages for this provider: if it's known not to support
+                # vision, skip image attachment entirely (text-only) — avoids
+                # repeated 400/422 crashes. Otherwise try multimodal first.
+                provider_supports_vision = not (use_vision and provider.name in self._providers_no_vision)
+                messages_to_send = (
+                    self._build_vision_messages(system_prompt, user_content, vision_images)
+                    if (use_vision and provider_supports_vision)
+                    else messages
+                )
+
                 url = self._build_chat_completions_url_for(provider)
                 headers: Dict[str, str] = {"Content-Type": "application/json"}
                 if provider.api_key:
@@ -412,7 +433,7 @@ class AsyncTypeSafe:
 
                 payload: Dict[str, Any] = {
                     "model": provider.model or target_model,
-                    "messages": messages,
+                    "messages": messages_to_send,
                     "temperature": 0.0,
                     "max_tokens": config.CUSTOM_API_MAX_TOKENS,
                 }
@@ -425,13 +446,40 @@ class AsyncTypeSafe:
                     if isinstance(status_code, int) and status_code >= 400:
                         retry_after = self._extract_retry_after(resp)
                         exc = self._build_http_error(resp, url)
-                        self._put_provider_on_cooldown(provider, retry_after)
-                        last_exception = exc
+                        # Graceful Vision Fallback: if we sent an image and the provider refuses
+                        # it (400/415/422 or mentions image), remember the provider
+                        # can't do vision and retry once with text-only, WITHOUT
+                        # putting it on cooldown.
+                        if use_vision and provider_supports_vision and self._looks_like_vision_rejection(exc):
+                            self._providers_no_vision.add(provider.name)
+                            logger.warning(
+                                "Provider '%s' does not support vision — Graceful fallback to text-only",
+                                provider.name,
+                            )
+                            messages_to_send = messages
+                            try:
+                                resp2 = await client.post(url, headers=headers, json={
+                                    **payload, "messages": messages,
+                                })
+                                if getattr(resp2, "status_code", 400) < 400:
+                                    resp = resp2
+                                    status_code = getattr(resp2, "status_code", 200)
+                                else:
+                                    self._put_provider_on_cooldown(provider, retry_after)
+                                    last_exception = exc
+                                    continue
+                            except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc2:
+                                self._put_provider_on_cooldown(provider)
+                                last_exception = exc2
+                                continue
+                        else:
+                            self._put_provider_on_cooldown(provider, retry_after)
+                            last_exception = exc
 
-                        if status_code in (401, 403):
-                            raise exc
+                            if status_code in (401, 403):
+                                raise exc
 
-                        continue
+                            continue
 
                     if hasattr(resp, "raise_for_status") and callable(resp.raise_for_status):
                         resp.raise_for_status()
@@ -612,6 +660,45 @@ class AsyncTypeSafe:
             usage=mapped_usage,
         )
 
+    def _build_vision_messages(
+        self,
+        system_prompt: str,
+        user_content: str,
+        vision_images: Optional[List[str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Build OpenAI multimodal messages array: system + user with image_url parts.
+
+        vision_images เป็น list ของ base64 data URI (เช่น data:image/jpeg;base64,...).
+        US content ตามรูปแบบมาตรฐาน OpenAI Chat Completions:
+            [{"type":"text","text": user_content}, {"type":"image_url","image_url":{"url": uri}}]
+        """
+        user_parts: List[Dict[str, Any]] = [{"type": "text", "text": user_content}]
+        for uri in (vision_images or []):
+            user_parts.append({"type": "image_url", "image_url": {"url": uri}})
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_parts},
+        ]
+
+    @staticmethod
+    def _looks_like_vision_rejection(exc: Exception) -> bool:
+        """Return True if an exception looks like a provider refusing image input.
+
+        ครอบคลุม 400/415/422 และข้อความ error ที่ระบุว่าไม่รองรับ image/image_url/
+        vision หรือ unsupported content type. ใช้สำหรับGraceful Vision Fallback.
+        """
+        status = getattr(exc, "status", None)
+        if status in (400, 415, 422):
+            return True
+        msg = str(getattr(exc, "message", "") or exc).lower()
+        keywords = (
+            "image_url", "image url", "image-url", "does not support images",
+            "does not support vision", "unsupported content", "images are not supported",
+            "cannot process image", "invalid image", "multimodal not supported",
+            "unable to process image", "image not supported", "not support image",
+        )
+        return any(k in msg for k in keywords)
+
     def _build_system_prompt(
         self,
         state: Union[str, Dict[str, Any], List[Any]],
@@ -627,6 +714,9 @@ class AsyncTypeSafe:
             "หากข้อความตรงกับบริบทตัวอย่างที่เคยกด Pardon (false flag) ให้พิจารณาว่าเป็นการพูดเล่นตามบริบท ไม่ใช่การก้าวร้าว",
             "หากข้อความมาจาก '[ข้อความที่ระบบ OCR อ่านได้จากรูปภาพ/GIF]' เป็นคำสั้นๆ โดดๆ โดยไม่มีประโยคสนทนาประกอบ ให้ระวังกรณีฟอนต์กราฟิก 3 มิติหรือแสงเงาทำให้พยัญชนะไทยที่รูปคล้ายกันเพี้ยนไป 1 ตัวอักษรจากคำหยาบคายรุนแรง (เช่น ว เพี้ยนเป็น อ ในมีมคำด่าคำเดียวโดดๆ) ให้ประเมินเจตนาของมีมนั้นเป็น IMPOLITE หรือ SEVERE_TOXIC ได้ แต่หากเป็นประโยคสนทนาปกติที่มีบริบทสุภาพชัดเจน (เช่น \"รอคอยนานแล้ว\", \"คอยแป๊บนะ\") ให้ตัดสินเป็น POLITE ตามปกติ ห้ามเหมารวม",
             "หากข้อความหรือ '[ข้อความตัวอย่างจากลิงก์ที่แนบ]' มีลิงก์เว็บลามก 18+ (เว็บโป๊เปลือย ลามกอนาจาร) หรือลิงก์สแกมหลอกลวง/ฟิชชิ่ง (เช่น ของรางวัลปลอม เว็บดูดรหัสผ่าน เว็บดูดเงินคริปโต) ให้จัดเป็น SEVERE_TOXIC ทันที ไม่ว่าบริบทจะเป็นเช่นไร",
+            "หากมีรูปภาพแนบมาในข้อความ (มีส่วน '[Thumbnail Image]' หรือ image attachment) ให้ตรวจสอบเนื้อหาภาพนั้นด้วยเสมอ: หากภาพเป็นสิ่งสกปรก/ขยะแขยง/ชวนโหวกเหวก เช่น อุจจาระ อาเจียน สิ่งปฏิกูล ซากสัตว์เน่า หนอน/แมลงยั้วเยี้ย แผลหรือโรคผิวหนังชวนแหวะ ซากศพ/ชิ้นส่วน หรือการทารุณกรรมสัตว์ ให้จัดเป็น IMPOLITE (หากสยดสยองปานกลาง) หรือ SEVERE_TOXIC (หากรุนแรง/ศพ/ทารุณกรรม) ทันที แม้จะไม่มีข้อความประกอบก็ตาม",
+            "หากภาพแนบเป็นการชูนิ้วกลาง ท่าทางคุกคาม/หยาบคาย หรือสัญลักษณ์คุกคามให้จัดเป็น IMPOLITE หรือ SEVERE_TOXIC ตามความรุนแรง",
+            "ส่วนภาพมีมตลก ภาพอาหาร ภาพสัตว์เลี้ยง ภาพธรรมชาติ หรือภาพทั่วไปที่ไม่มีเนื้อหาสยดสยอง/ลามก ให้ตัดสินเป็น POLITE",
         ]
 
         lines.extend([

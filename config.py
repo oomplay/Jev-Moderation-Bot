@@ -86,6 +86,22 @@ NSFW_THRESHOLD: float = float(os.environ.get("NSFW_THRESHOLD", "0.60"))
 NSFW_SEVERE_THRESHOLD: float = float(os.environ.get("NSFW_SEVERE_THRESHOLD", "0.85"))
 NSFW_GRAY_ZONE_LOW: float = float(os.environ.get("NSFW_GRAY_ZONE_LOW", "0.35"))
 
+# NSFL / Gore & Disgusting ภาพสยดสยอง/เลือดสาด/ศพ/แผลเหวอะ (ตรวจจากช่อง NSFL ของ
+# โมเดล ONNX เดิม — ไม่โหลดโมเดลใหม่เพิ่มเลย Zero-Extra-RAM)
+# NSFL_SUGGESTIVE_THRESHOLD: พบเลือด/บาดแผลอุจาดตา -> บล็อกทันที Tier 2 IMPOLITE
+# NSFL_SEVERE_THRESHOLD:     พบภาพสยดสยองรุนแรง/ศพ/ชิ้นส่วน -> บล็อกทันที Tier 1 SEVERE_TOXIC
+# กฎเหล็ก: ภาพ NSFL ต้องถูกลบทุกห้อง รวมถึงห้อง 18+ (ข้ามได้เฉพาะ nsfw_score เท่านั้น)
+NSFL_SUGGESTIVE_THRESHOLD: float = float(os.environ.get("NSFL_SUGGESTIVE_THRESHOLD", "0.30"))
+NSFL_SEVERE_THRESHOLD: float = float(os.environ.get("NSFL_SEVERE_THRESHOLD", "0.50"))
+
+# Thumbnail Vision Check — ตรวจภาพขยะแขยง/ชวนโหวกเหวกไร้ข้อความ (อุจจาระ/อาเจียน/ซากสัตว์/
+# หนอนยั้วเยี้ย/ทารุณสัตว์/ชูนิ้วกลาง) ที่โมเดล ONNX มองเป็น SFW ผ่าน API Vision
+VISION_GROSS_CHECK_ENABLED: bool = os.environ.get("VISION_GROSS_CHECK_ENABLED", "true").lower() == "true"
+# หากว่าง ให้ใช้โมเดลของแต่ละ Provider ตามปกติ; ถ้ากำหนดชื่อโมเดล ใช้โมเดลนั้นสำหรับงานตรวจภาพ
+VISION_API_MODEL: str = os.environ.get("VISION_API_MODEL", "")
+# ย่อภาพในหน่วยความจำให้ด้านยาวสุดไม่เกินค่านี้ (px) แล้วแปลงเป็น RGB JPEG quality=70
+VISION_MAX_IMAGE_DIM: int = int(os.environ.get("VISION_MAX_IMAGE_DIM", "384"))
+
 DATABASE_PATH: str = os.environ.get("DATABASE_PATH", "bot_data.db")
 COMMAND_PREFIX: str = os.environ.get("COMMAND_PREFIX", "!")
 CONTAINER_FOOTER: str = os.environ.get("CONTAINER_FOOTER", "Built by [@brainstormity](https://x.com/brainstormity)")
