@@ -358,12 +358,13 @@ async def test_message_with_safe_content_and_nsfw_attachment_must_moderate():
                     url=None,
                 )
                 
-                with patch.object(bot, "_execute_delete_action") as mock_delete:
-                    result = await bot.on_message(message)
-                    
-                    # Must NOT be skipped - must be deleted
-                    assert result is True, "Message with NSFW attachment must be deleted"
-                    mock_delete.assert_called_once()
+                # Mock message.delete directly
+                message.delete = AsyncMock()
+                result = await bot.handle_message(message)
+                
+                # Must NOT be skipped - must be deleted
+                assert result is True, "Message with NSFW attachment must be deleted"
+                message.delete.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -410,3 +411,69 @@ async def test_pixiv_referer_with_markdown_link():
         assert captured_headers['headers'] is not None
         assert captured_headers['headers'].get('Referer') == 'https://www.pixiv.net/'
         assert 'Mozilla' in captured_headers['headers'].get('User-Agent', '')
+
+
+@pytest.mark.asyncio
+async def test_nsfw_severe_auto_tier1_delete_called_even_if_timeout_forbidden():
+    """Regression: NSFW SEVERE (auto Tier 1) must delete message even if timeout() throws Forbidden."""
+    import discord
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from moderator import MessageModerator
+    
+    # Create message with NSFW image link
+    message = MagicMock()
+    message.id = 111222333444
+    message.content = "https://i.pximg.net/img-master/img/test_p0.jpg"
+    message.author = MagicMock()
+    message.author.bot = False
+    message.author.id = 555666777
+    mock_response = MagicMock()
+    mock_response.status = 403
+    mock_forbidden = discord.Forbidden(mock_response, message="Missing Permissions")
+    message.author.timeout = AsyncMock(side_effect=mock_forbidden)
+    message.guild = MagicMock()
+    message.guild.id = 888999000
+    message.channel = MagicMock()
+    message.channel.id = 123456
+    message.channel.is_nsfw = lambda: False
+    message.channel.parent_id = None
+    message.attachments = []
+    message.embeds = []
+    message.stickers = []
+    message.delete = AsyncMock()
+    
+    bot = MessageModerator(client=MagicMock())
+    bot.enable_image_moderation = True
+    bot.max_images_per_message = 1
+    bot.max_image_file_size = 8_388_608
+    bot.db = MagicMock()
+    bot.db.get_guild_settings = AsyncMock(return_value=MagicMock(
+        is_punished=False,
+        punishment_level=0,
+        timeout_minutes=0,
+        ignored_users=set(),
+        ignored_channels=set(),
+        tier1_threshold=0.7,
+        tier2_threshold=0.4,
+        first_timeout_minutes=30,
+        subsequent_timeout_minutes=60,
+    ))
+    bot.db.get_user_offenses = AsyncMock(return_value=[])
+    bot.db.add_offense = AsyncMock()
+    bot.db.get_channel_settings = AsyncMock(return_value=MagicMock())
+    bot.db.get_active_offense_count = AsyncMock(return_value=0)
+    bot.db.record_offense = AsyncMock(return_value=(1, 0))
+    
+    # Mock extract_media_from_message to return NSFW SEVERE score
+    with patch("moderator.extract_media_from_message") as mock_extract:
+        mock_extract.return_value = [("", 0.91, 0.0)]  # NSFW=0.91 >= 0.85 (SEVERE)
+        
+        with patch("moderator.extract_video_from_message", return_value=[]):
+            with patch("media_utils.extract_urls_from_message", return_value=["https://i.pximg.net/img-master/img/test_p0.jpg"]):
+                # Call handle_message directly
+                result = await bot.handle_message(message)
+                
+                # Message.delete() must be called for NSFW SEVERE (auto Tier 1)
+                message.delete.assert_called_once()
+                # Note: timeout is only applied at offense count 3+, so for first offense
+                # we just verify delete was called

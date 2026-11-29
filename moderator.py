@@ -1118,8 +1118,13 @@ class MessageModerator:
         """
         try:
             await message.delete()
-        except (discord.Forbidden, discord.NotFound):
-            logger.warning("Could not delete blocked-URL message %s", message.id)
+            logger.info("Deleted blocked-URL message %s in channel #%s", message.id, message.channel.id)
+        except discord.NotFound:
+            logger.info("Blocked-URL message %s already deleted - skipping", message.id)
+        except discord.Forbidden:
+            logger.warning("Failed to delete blocked-URL message %s: discord.Forbidden (403)", message.id)
+        except discord.HTTPException as exc:
+            logger.warning("Failed to delete blocked-URL message %s: %s", message.id, exc)
 
         # Build DM content
         dm_body = (
@@ -1223,8 +1228,13 @@ class MessageModerator:
 
         try:
             await message.delete()
-        except (discord.Forbidden, discord.NotFound):
-            logger.warning("Could not delete flood-spam message %s", message.id)
+            logger.info("Deleted flood-spam message %s in channel #%s", message.id, message.channel.id)
+        except discord.NotFound:
+            logger.info("Flood-spam message %s already deleted - skipping", message.id)
+        except discord.Forbidden:
+            logger.warning("Failed to delete flood-spam message %s: discord.Forbidden (403)", message.id)
+        except discord.HTTPException as exc:
+            logger.warning("Failed to delete flood-spam message %s: %s", message.id, exc)
 
         # Build DM content
         dm_body = (
@@ -1752,11 +1762,20 @@ class MessageModerator:
             )
         else:
             audit_reason = f"TypeSafe AI {tier_label}: {choice} (Threat: {threat_prob:.2f}, Conf: {confidence:.2f}, Noul: {noul:.2f})"
+        # Delete message FIRST before any other action (timeout, DM, mod-log)
         try:
             await message.delete()
             await _mark_message_punished(message.id)
-        except (discord.Forbidden, discord.NotFound) as exc:
-            logger.warning("Could not delete message %s: %s", message.id, exc)
+            logger.info("Deleted offending message %s in channel #%s", message.id, message.channel.id)
+        except discord.NotFound:
+            # Message already deleted - skip silently
+            logger.info("Message %s already deleted - skipping", message.id)
+        except discord.Forbidden as exc:
+            # 403 Forbidden - bot lacks "Manage Messages" permission
+            logger.warning("Failed to delete message %s: discord.Forbidden (403) - bot needs 'Manage Messages' permission", message.id)
+        except discord.HTTPException as exc:
+            # Other HTTP errors
+            logger.warning("Failed to delete message %s: %s", message.id, exc)
 
         # 6. Progressive Escalation Ladder based on user's active offense count
         prior_active_count = await self.db.get_active_offense_count(guild.id, message.author.id)
