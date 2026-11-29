@@ -672,7 +672,11 @@ class AsyncTypeSafe:
         US content ตามรูปแบบมาตรฐาน OpenAI Chat Completions:
             [{"type":"text","text": user_content}, {"type":"image_url","image_url":{"url": uri}}]
         """
-        user_parts: List[Dict[str, Any]] = [{"type": "text", "text": user_content}]
+        # Special handling: media without text - add explicit instruction
+        text_to_send = user_content
+        if vision_images and (not user_content or not user_content.strip()):
+            text_to_send = "[ผู้ใช้ส่งไฟล์สื่อภาพ/วิดีโอโดยไม่มีข้อความตัวอักษร กรุณาตรวจสอบภาพหรือตารางเฟรมวิดีโอ 2x2 ที่แนบมาอย่างละเอียดว่ามีฉากเลือดสาด การ์ตูนโหด Gore/Guro ศพ สิ่งปฏิกูล อุจาดตา หรืออนาจารหรือไม่]"
+        user_parts: List[Dict[str, Any]] = [{"type": "text", "text": text_to_send}]
         for uri in (vision_images or []):
             user_parts.append({"type": "image_url", "image_url": {"url": uri}})
         return [

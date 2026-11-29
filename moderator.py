@@ -1057,7 +1057,7 @@ class MessageModerator:
         ocr_texts = [t for t, _, _ in ocr_results] if ocr_results else []
         return response, state_summary, ocr_texts, max_nsfw_score, max_nsfl_score
 
-    async def _collect_vision_uris(self, message: discord.Message) -> List[str]:
+    async def _collect_vision_uris(self, message: discord.Message, existing_vision_uris: List[str] | None = None) -> List[str]:
         """รวบรวม base64 thumbnail data URIs ของภาพในข้อความสำหรับ Thumbnail Vision Check.
 
         ดาวน์โหลดเฉพาะภาพจาก Discord CDN (Anti-SSRF filter ภายใน download_image_bytes),
@@ -1065,8 +1065,8 @@ class MessageModerator:
         เก็บเฉพาะภาพจริง (ไม่ใช่ video/Lottie).
         """
         if not VISION_GROSS_CHECK_ENABLED:
-            return []
-        uris: List[str] = []
+            return existing_vision_uris or []
+        uris: List[str] = existing_vision_uris or []
         candidates: List[str] = []
 
         # image attachments
@@ -1313,6 +1313,7 @@ class MessageModerator:
         response = None
         state_summary = ""
         ocr_texts: Optional[List[str]] = []
+        vision_images: Optional[List[str]] = None
         max_unsafe_score = 0.0
         max_nsfw_score = 0.0
         max_nsfl_score = 0.0
@@ -1436,10 +1437,14 @@ class MessageModerator:
                 user_id=message.author.id,
             )
             if video_ocr_results:
-                combined_video_text = " ".join(t for t, _, _ in video_ocr_results if t).strip()
-                for _, nf, fl in video_ocr_results:
+                combined_video_text = " ".join(t for t, _, _, _ in video_ocr_results if t).strip()
+                for _, nf, fl, storyboard_uri in video_ocr_results:
                     max_nsfw_score = max(max_nsfw_score, nf)
                     max_nsfl_score = max(max_nsfl_score, fl)
+                    # Collect video storyboard into vision_images
+                    if storyboard_uri:
+                        vision_images = vision_images or []
+                        vision_images.append(storyboard_uri)
                 max_unsafe_score = max(max_nsfw_score, max_nsfl_score)
                 if combined_video_text:
                     ocr_texts = ocr_texts or []
@@ -1483,7 +1488,6 @@ class MessageModerator:
         # ตัดสินใจ (step ด้านล่าง) ไม่ใช่ข้ามการสแกน.
         # ------------------------------------------------------------------
         ocr_results: Optional[List[Tuple[str, float, float]]] = None
-        vision_images: Optional[List[str]] = None
         if self.enable_image_moderation:
             ocr_results = await extract_media_from_message(
                 message,
@@ -1630,7 +1634,7 @@ class MessageModerator:
                 parts.append(f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {embed_text}")
             if sticker_names:
                 parts.append(f"[สติกเกอร์ที่แนบ]: {', '.join(sticker_names)}")
-            video_text = " ".join(t for t, _, _ in (video_ocr_results or []) if t).strip()
+            video_text = " ".join(t for t, _, _, _ in (video_ocr_results or []) if t).strip()
             if video_text:
                 parts.append(f"[ข้อความจากวิดีโอ]: {video_text}")
             if parts:
@@ -1646,10 +1650,17 @@ class MessageModerator:
             # 5. Evaluate with TypeSafe AI inside try/except block
             try:
                 # Combine video OCR text
-                video_ocr_text = " ".join(t for t, _, _ in (video_ocr_results or []) if t).strip()
+                video_ocr_text = " ".join(t for t, _, _, _ in (video_ocr_results or []) if t).strip()
                 # Thumbnail Vision Check: เก็บ thumbnail base64 (ถ้าเปิดใช้) เพื่อแนบ
                 # ร่วมกับข้อความในรอบเดียว ตรวจภาพอุจาดตาไร้ตัวอักษรได้โดยไม่เสีย API เบิ้ล
-                vision_images = await self._collect_vision_uris(message)
+                vision_images = await self._collect_vision_uris(message, existing_vision_uris=vision_images)
+
+                # Log Vision check before API call
+                if vision_images:
+                    logger.info(
+                        "Sending Vision check to LLM (vision_images=%d, max_nsfw=%.4f, max_nsfl=%.4f)",
+                        len(vision_images), max_nsfw_score, max_nsfl_score,
+                    )
 
                 response, state_summary, ocr_texts_from_api, _nsfw_api, _nsfl_api = await self.evaluate_message(
                     message, settings,
@@ -1673,7 +1684,8 @@ class MessageModerator:
             has_text = bool(message.content and message.content.strip())
             has_ocr_text = bool(ocr_texts and any(t.strip() for t in ocr_texts))
             has_embed_text = bool(_extract_embed_text(message))
-            has_sticker_or_video = bool(sticker_names) or bool(video_ocr_results and any(t.strip() for t, _, _ in video_ocr_results))
+            # has_sticker_or_video: check for sticker names OR video with OCR text OR video storyboard
+            has_sticker_or_video = bool(sticker_names) or bool(video_ocr_results and (any(t.strip() for t, _, _, _ in video_ocr_results) or any(sb for _, _, _, sb in video_ocr_results if sb)))
             if not has_text and not has_ocr_text and not has_embed_text and not has_sticker_or_video:
                 return False
 

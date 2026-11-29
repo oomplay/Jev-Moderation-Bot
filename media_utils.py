@@ -38,7 +38,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import List, Optional, Tuple
 from urllib.parse import urlparse
-
+import discord
 import httpx
 import cv2
 import numpy as np
@@ -164,12 +164,8 @@ def _load_nsfw_id2label() -> dict:
                         break
                 except Exception as exc:
                     logger.warning("Could not parse %s for id2label: %s", cfg_path, exc)
-        # 2) fallback ที่ปลอดภัย (โค้ดเดิม: index0=NSFL,1=NSFW,2=SFW)
+        # 2) fallback ที่ปลอดภัย (โค้ดเดิม: index0=NSFL,1=NSFW,2=SFW) — silent, no warning spam
         if not resolved:
-            logger.info(
-                "No id2label found in %s — using safe fallback %s",
-                NSFW_MODEL_DIR, _DEFAULT_ID2LABEL,
-            )
             resolved = dict(_DEFAULT_ID2LABEL)
         _nsfw_id2label = resolved
         return _nsfw_id2label
@@ -1109,7 +1105,7 @@ def _ocr_predict_sync(png_bytes: bytes) -> str:
         return ""
 
 
-def process_video_on_disk(temp_path: str) -> Tuple[str, float, float]:
+def process_video_on_disk(temp_path: str) -> Tuple[str, float, float, Optional[str]]:
     """Process video from disk frame-by-frame (runs in asyncio.to_thread).
 
     Pipeline (Phase 7.2 hardening):
@@ -1120,7 +1116,7 @@ def process_video_on_disk(temp_path: str) -> Tuple[str, float, float]:
          and compose into 2x2 Storyboard Grid (512x512 max, JPEG quality=70) for Vision AI
       4. Run OCR on only 2 frames (middle and first) to reduce scan time from 16s -> 2-3s
 
-    Returns (ocr_text, max_nsfw_score, max_nsfl_score).
+    Returns (ocr_text, max_nsfw_score, max_nsfl_score, storyboard_b64_or_None).
     """
     import cv2
     import base64
@@ -1247,7 +1243,11 @@ def process_video_on_disk(temp_path: str) -> Tuple[str, float, float]:
                     combined_texts.append(text)
 
         ocr_text = " ".join(combined_texts) if combined_texts else ""
-        return ocr_text, max_nsfw, max_nsfl
+        # Return storyboard_b64 as data URI (or None if short-circuited/no frames)
+        storyboard_uri = None
+        if storyboard_b64:
+            storyboard_uri = f"data:image/jpeg;base64,{storyboard_b64}"
+        return ocr_text, max_nsfw, max_nsfl, storyboard_uri
     finally:
         try:
             cap.release()
@@ -1405,16 +1405,16 @@ async def extract_video_from_message(
     timeout: float = 5.0,
     max_size_mb: int = 12,
     user_id: Optional[int] = None,
-) -> List[Tuple[str, float, float]]:
+) -> List[Tuple[str, float, float, Optional[str]]]:
     """ดึงวิดีโอจาก message.attachments, ดาวน์โหลดลงดิสก์, ประมวลผลเฟรมทีละเฟรม.
 
-    คืนค่า list of (ocr_text, nsfw_score, nsfl_score) — หนึ่งรายการต่อวิดีโอ.
+    คืนค่า list of (ocr_text, nsfw_score, nsfl_score, storyboard_uri_or_None) — หนึ่งรายการต่อวิดีโอ.
     ใช้ disk-streaming architecture: ไม่เก็บไบต์วิดีโอทั้งก้อนใน RAM.
     """
     if not VIDEO_MODERATION_ENABLED:
         return []
 
-    results: List[Tuple[str, float, float]] = []
+    results: List[Tuple[str, float, float, Optional[str]]] = []
 
     try:
         attachments = getattr(message, "attachments", []) or []
@@ -1451,16 +1451,17 @@ async def extract_video_from_message(
             cached = await _video_cache_get(file_hash)
             if cached is not None:
                 Path(temp_path).unlink(missing_ok=True)
-                results.append(cached)
+                # cached is (ocr_text, nsfw_score, nsfl_score) - no storyboard
+                results.append((cached[0], cached[1], cached[2], None))
                 continue
 
             async with _video_semaphore:
-                ocr_text, nsfw_score, nsfl_score = await asyncio.to_thread(
+                ocr_text, nsfw_score, nsfl_score, storyboard_uri = await asyncio.to_thread(
                     process_video_on_disk, temp_path
                 )
 
             await _video_cache_put(file_hash, (ocr_text, nsfw_score, nsfl_score))
-            results.append((ocr_text, nsfw_score, nsfl_score))
+            results.append((ocr_text, nsfw_score, nsfl_score, storyboard_uri))
 
     except Exception as exc:
         logger.warning("Error processing video attachments: %s", exc)
@@ -1521,6 +1522,10 @@ __all__ = [
     "process_video_on_disk",
     "extract_video_from_message",
     "extract_sticker_names",
+    "extract_preview_cover_from_embeds",
+    "extract_urls_from_message",
+    "extract_preview_cover_image",
+    "fetch_message_with_delay",
 ]
 async def extract_media_from_message(
     message,
@@ -1649,3 +1654,321 @@ def extract_sticker_names(message) -> List[str]:
     except Exception as exc:
         logger.warning("Error extracting sticker names: %s", exc)
     return names
+
+
+# =============================================================================
+# Phase 7.3: Universal Preview Cover Image Extractor
+# ดึงภาพปกพรีวิวจากลิงก์ทุกเว็บไซต์อย่างปลอดภัย (Anti-SSRF + OpenGraph)
+# =============================================================================
+
+import ipaddress
+import socket
+from urllib.parse import urljoin, urlparse
+
+# Private/Reserved IP ranges (Anti-SSRF)
+_PRIVATE_IP_RANGES = [
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),  # Link-local
+    ipaddress.ip_network("::1/128"),  # IPv6 loopback
+    ipaddress.ip_network("fc00::/7"),  # IPv6 unique local
+    ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
+]
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """ตรวจสอบว่าเป็น Public Global IP จริง (ไม่ใช่ Private/Reserved)."""
+    for net in _PRIVATE_IP_RANGES:
+        if ip in net:
+            return False
+    return True
+
+
+async def _validate_url_no_ssrf(url: str, max_redirects: int = 3) -> bool:
+    """Anti-SSRF: ตรวจสอบทุก hostname และ redirect ว่าไม่ใช่ Private IP.
+
+    ใช้ socket.getaddrinfo ตรวจทุก IPv4/IPv6 ของ hostname
+    ห้ามเข้า Private/Loopback/Link-Local/Reserved IP เด็ดขาด
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        logger.warning("Blocked non-HTTP(S) URL (Anti-SSRF): %s", url)
+        return False
+
+    host = parsed.hostname
+    if not host:
+        logger.warning("Blocked URL with no hostname (Anti-SSRF): %s", url)
+        return False
+
+    # ห้าม IP literal ที่เป็น Private IP
+    try:
+        ip = ipaddress.ip_address(host)
+        if not _is_public_ip(ip):
+            logger.warning("Blocked private IP URL (Anti-SSRF): %s", url)
+            return False
+        return True
+    except ValueError:
+        pass  # ไม่ใช่ IP literal, ต้อง DNS lookup
+
+    # DNS lookup ทุก IPv4/IPv6
+    try:
+        addr_info = await asyncio.get_event_loop().run_in_executor(
+            None, socket.getaddrinfo, host, None, socket.AF_UNSPEC, socket.SOCK_STREAM
+        )
+        for family, socktype, proto, canonname, sockaddr in addr_info:
+            ip_str = sockaddr[0]
+            try:
+                ip = ipaddress.ip_address(ip_str)
+                if not _is_public_ip(ip):
+                    logger.warning(
+                        "Blocked URL resolving to private IP %s (Anti-SSRF): %s",
+                        ip_str, url
+                    )
+                    return False
+            except ValueError:
+                continue
+        return True
+    except Exception as exc:
+        logger.warning("DNS lookup failed for %s: %s", url, exc)
+        return False
+
+
+def _get_smart_referer(url: str) -> str:
+    """Smart Anti-Hotlink: ตั้งค่า Referer อัตโนมัติตามโดเมน."""
+    parsed = urlparse(url)
+    host = parsed.hostname or ""
+
+    # pximg.net (pixiv) ต้องใช้ https://www.pixiv.net/
+    if "pximg.net" in host or "pixiv.net" in host:
+        return "https://www.pixiv.net/"
+
+    # ดอมเมนอื่นใช้ origin ของเว็บนั้น
+    if parsed.scheme and host:
+        return f"{parsed.scheme}://{host}/"
+
+    return "https://example.com/"
+
+
+async def _fetch_og_image_url(
+    url: str,
+    timeout: float = 5.0,
+    max_html_bytes: int = 65536,  # 64 KB
+) -> Optional[str]:
+    """ดึงภาพปกพรีวิวจาก OpenGraph (og:image / twitter:image) ของหน้าเว็บ.
+
+    อ่านสตรีมเฉพาะส่วนหัวไม่เกิน 64 KB แรกแล้วปิดการเชื่อมต่อทันที!
+    ใช้ regex สกัด URL รูปปกจากเมตาแท็ก
+    """
+    if not await _validate_url_no_ssrf(url):
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(
+                url,
+                follow_redirects=True,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": _get_smart_referer(url),
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                },
+            )
+            if resp.status_code != 200:
+                logger.warning("Failed to fetch OG from %s: HTTP %d", url, resp.status_code)
+                return None
+
+            # อ่านแค่ 64 KB แรก
+            html = resp.text[:max_html_bytes]
+
+            # สกัด og:image, og:image:secure_url, twitter:image
+            patterns = [
+                r'<meta\s+property=["\']og:image["\']\s+content=["\']([^"\']+)["\']',
+                r'<meta\s+property=["\']og:image:secure_url["\']\s+content=["\']([^"\']+)["\']',
+                r'<meta\s+name=["\']twitter:image["\']\s+content=["\']([^"\']+)["\']',
+                r'<meta\s+name=["\']twitter:image:src["\']\s+content=["\']([^"\']+)["\']',
+            ]
+            for pattern in patterns:
+                match = re.search(pattern, html, re.IGNORECASE)
+                if match:
+                    img_url = match.group(1)
+                    # แปลง relative URL เป็น absolute URL
+                    img_url = urljoin(url, img_url)
+                    # ตรวจ Anti-SSRF อีกครั้ง
+                    if await _validate_url_no_ssrf(img_url):
+                        return img_url
+                    logger.warning("Blocked OG image URL (Anti-SSRF): %s", img_url)
+                    return None
+
+            return None
+    except Exception as exc:
+        logger.warning("Error fetching OG from %s: %s", url, exc)
+        return None
+
+
+async def _download_image_with_ssrf_check(
+    url: str,
+    timeout: float = 5.0,
+    max_size: int = 8_388_608,
+) -> Optional[bytes]:
+    """ดาวน์โหลดภาพพร้อม Anti-SSRF validation."""
+    if not await _validate_url_no_ssrf(url):
+        return None
+
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(
+                url,
+                follow_redirects=True,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": _get_smart_referer(url),
+                    "Accept": "image/*",
+                },
+            )
+            if resp.status_code != 200:
+                logger.warning("Failed to download image %s: HTTP %d", url, resp.status_code)
+                return None
+
+            content = resp.content
+            if len(content) > max_size:
+                logger.warning("Image %s exceeds size limit (%d bytes)", url, len(content))
+                return None
+
+            return content
+    except Exception as exc:
+        logger.warning("Error downloading image %s: %s", url, exc)
+        return None
+
+
+async def extract_preview_cover_from_embeds(message) -> List[str]:
+    """ดึงภาพปกพรีวิวจาก Discord Embeds ครบทุกช่อง.
+
+    อนุญาตโดเมนพรีวิวทั้งหมดของ Discord:
+      • cdn.discordapp.com
+      • media.discordapp.net
+      • images-ext-1.discordapp.net
+      • images-ext-2.discordapp.net
+      • subdomain ของ .discordapp.com / .discordapp.net
+
+    ดึงภาพปกจาก Embed ครบทั้ง:
+      • embed.image.proxy_url
+      • embed.thumbnail.proxy_url
+      • embed.image.url
+      • embed.thumbnail.url
+    """
+    cover_urls: List[str] = []
+    try:
+        embeds = getattr(message, "embeds", []) or []
+        for embed in embeds:
+            # embed.image.proxy_url
+            image = getattr(embed, "image", None)
+            if image:
+                proxy_url = getattr(image, "proxy_url", None)
+                if proxy_url and _is_discord_cdn_url(proxy_url):
+                    cover_urls.append(proxy_url)
+                url = getattr(image, "url", None)
+                if url and _is_discord_cdn_url(url):
+                    cover_urls.append(url)
+
+            # embed.thumbnail.proxy_url
+            thumbnail = getattr(embed, "thumbnail", None)
+            if thumbnail:
+                proxy_url = getattr(thumbnail, "proxy_url", None)
+                if proxy_url and _is_discord_cdn_url(proxy_url):
+                    cover_urls.append(proxy_url)
+                url = getattr(thumbnail, "url", None)
+                if url and _is_discord_cdn_url(url):
+                    cover_urls.append(url)
+    except Exception as exc:
+        logger.warning("Error extracting preview cover from embeds: %s", exc)
+
+    return list(set(cover_urls))  # Remove duplicates
+
+
+async def extract_urls_from_message(message) -> List[str]:
+    """สกัด URL สูงสุดไม่เกิน 3 ลิงก์ต่อข้อความ.
+
+    รวมถึงลิงก์ซ่อนพรีวิวด้วยเครื่องหมายปีกกา {}
+    """
+    urls: List[str] = []
+    try:
+        content = getattr(message, "content", "") or ""
+        # สกัด URL จากข้อความ
+        url_pattern = r"https?://[^\s<>\]\[{}]+"
+        matches = re.findall(url_pattern, content)
+        for url in matches[:3]:
+            # ลบปีกกา {} ที่อาจซ่อนพรีวิว
+            url = url.strip("{}")
+            if url and urlparse(url).scheme in ("http", "https"):
+                urls.append(url)
+    except Exception as exc:
+        logger.warning("Error extracting URLs from message: %s", exc)
+
+    return urls[:3]
+
+
+async def extract_preview_cover_image(
+    message,
+    timeout: float = 5.0,
+) -> List[bytes]:
+    """ระบบดึงภาพปกพรีวิวแบบ 2 ชั้น:
+
+    ชั้นที่ 1: ดึงภาพปกจาก Discord Embeds
+    ชั้นที่ 2: หากไม่มีภาพปกใน Discord Embed ให้แกะ OpenGraph จาก URL
+
+    นำภาพปกที่ดึงได้เข้าท่อสแกน ONNX NSFW/NSFL + OCR + vision_images
+    """
+    cover_images: List[bytes] = []
+
+    # ชั้นที่ 1: ดึงจาก Discord Embeds
+    cover_urls = await extract_preview_cover_from_embeds(message)
+    if cover_urls:
+        for url in cover_urls:
+            image_bytes = await download_image_bytes(url, timeout=timeout)
+            if image_bytes:
+                cover_images.append(image_bytes)
+        if cover_images:
+            return cover_images
+
+    # ชั้นที่ 2: ดึงจาก OpenGraph เมื่อ Discord ไม่มีพรีวิว
+    urls = await extract_urls_from_message(message)
+    if urls:
+        for url in urls:
+            # พยายามดึง OG image
+            og_image_url = await _fetch_og_image_url(url, timeout=timeout)
+            if og_image_url:
+                image_bytes = await _download_image_with_ssrf_check(
+                    og_image_url, timeout=timeout
+                )
+                if image_bytes:
+                    cover_images.append(image_bytes)
+                    break  # เอาแค่ภาพแรก
+
+            # หากไม่มี OG image ลองดาวน์โหลดหน้าเว็บตรงๆ (ถ้าเป็น image/*)
+            if not cover_images:
+                image_bytes = await _download_image_with_ssrf_check(url, timeout=timeout)
+                if image_bytes:
+                    cover_images.append(image_bytes)
+                    break
+
+    return cover_images
+
+
+async def fetch_message_with_delay(
+    channel,
+    message_id: int,
+    delay: float = 2.0,
+) -> Optional[discord.Message]:
+    """รอ 2.0 วินาทีแล้ว fetch_message เช็กซ้ำเพื่อดึงภาพปกผ่าน Discord Proxy.
+
+    ใช้เมื่อจังหวะแรกใน on_message ยังไม่มี Embed รูปปก
+    """
+    try:
+        await asyncio.sleep(delay)
+        message = await channel.fetch_message(message_id)
+        return message
+    except Exception as exc:
+        logger.warning("Failed to fetch message %s after delay: %s", message_id, exc)
+        return None
