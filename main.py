@@ -514,6 +514,9 @@ async def _check_edit_rate_limit(user_id: int) -> bool:
     async with _edit_check_guard:
         timestamps = _edit_check_timestamps.get(user_id, [])
         timestamps = [t for t in timestamps if t > window_start]
+        # Remove empty user keys immediately after filtering
+        if not timestamps:
+            _edit_check_timestamps.pop(user_id, None)
         if len(timestamps) >= EDIT_CHECK_RATE_LIMIT:
             _edit_check_timestamps[user_id] = timestamps
             logger.warning(

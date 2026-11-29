@@ -205,12 +205,30 @@ _GUILD_INVITES_MAX = 500
 
 
 def _flood_prune_if_needed() -> None:
-    if len(_FLOOD_USER_TIMESTAMPS) > _FLOOD_MAX_USERS:
+    """Prune empty user keys and enforce max user cap (2000) for flood dicts.
+    
+    Called after filtering old timestamps to remove keys with no remaining data.
+    Also enforces a hard cap of 2000 users to prevent memory bloat.
+    """
+    # Step 1: Remove empty user keys from all three flood dicts
+    empty_keys = [
+        uid for uid, ts_list in _FLOOD_USER_TIMESTAMPS.items()
+        if not ts_list
+    ]
+    for uid in empty_keys:
+        _FLOOD_USER_TIMESTAMPS.pop(uid, None)
+        _FLOOD_USER_CONTENT.pop(uid, None)
+        _FLOOD_BURST_LAST_OFFENSE.pop(uid, None)
+    
+    # Step 2: Enforce hard cap of 2000 users (drop oldest half if exceeded)
+    if len(_FLOOD_USER_TIMESTAMPS) > 2000:
         keys_to_remove = list(_FLOOD_USER_TIMESTAMPS.keys())[: len(_FLOOD_USER_TIMESTAMPS) // 2]
         for k in keys_to_remove:
             _FLOOD_USER_TIMESTAMPS.pop(k, None)
             _FLOOD_USER_CONTENT.pop(k, None)
             _FLOOD_BURST_LAST_OFFENSE.pop(k, None)
+    
+    # Step 3: Prune _FLOOD_ALREADY_CHECKED if needed
     if len(_FLOOD_ALREADY_CHECKED) > _FLOOD_CHECKED_MAX:
         # Drop half of the oldest entries (set is unordered, so pop arbitrary items)
         to_remove = list(_FLOOD_ALREADY_CHECKED)[: len(_FLOOD_ALREADY_CHECKED) // 2]
@@ -299,6 +317,11 @@ async def _check_anti_flood(
     timestamps = [t for t in timestamps if t > window_start]
     timestamps.append(now)
     _FLOOD_USER_TIMESTAMPS[user_id] = timestamps
+    # Remove empty keys immediately after filtering
+    if not timestamps:
+        _FLOOD_USER_TIMESTAMPS.pop(user_id, None)
+        _FLOOD_USER_CONTENT.pop(user_id, None)
+        _FLOOD_BURST_LAST_OFFENSE.pop(user_id, None)
     _flood_prune_if_needed()
 
     if len(timestamps) > _config.FLOOD_MAX_MESSAGES:
@@ -311,6 +334,9 @@ async def _check_anti_flood(
     same_content_count = sum(1 for _, c in content_history if c == content)
     content_history.append((now, content))
     _FLOOD_USER_CONTENT[user_id] = content_history
+    # Remove empty keys immediately after filtering
+    if not content_history:
+        _FLOOD_USER_CONTENT.pop(user_id, None)
 
     if same_content_count >= _config.FLOOD_MAX_DUPLICATES:
         return f"ส่งข้อความซ้ำกันเกินกำหนด ({same_content_count + 1} ครั้งติดกันภายใน 15 วินาที)"
@@ -462,6 +488,24 @@ def _extract_embed_text(message: discord.Message) -> Optional[str]:
     return combined or None
 
 
+def _sanitize_user_content_for_prompt(content: str) -> str:
+    """Sanitize user content before embedding in LLM prompt to prevent injection.
+    
+    - Converts fake closing tags that users might type to escape data boundaries
+    - Wraps content with raw data boundary markers
+    - Removes control characters except newline/tab
+    """
+    import re
+    # Remove control characters (except newline/tab)
+    clean = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', content)
+    # Convert fake closing tags to escaped versions
+    clean = clean.replace("</data>", "&lt;/data&gt;")
+    clean = clean.replace("```", "&grave;&grave;&grave;")
+    clean = clean.replace("=== END", "&equiv;&equiv;&equiv; END")
+    # Wrap with raw data boundary
+    return f"<data>{clean}</data>"
+
+
 def build_state_summary(
     message: discord.Message,
     recent_false_flags: Optional[List[str]] = None,
@@ -495,21 +539,26 @@ def build_state_summary(
         "\n=== MESSAGE EVALUATION TARGET ===",
     ])
 
-    # embed text from link previews (title/description)
+    # embed text from link previews (title/description) - sanitize to prevent injection
     if embed_text:
-        state_lines.append(f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {embed_text}")
-    # sticker names
+        safe_embed = _sanitize_user_content_for_prompt(embed_text)
+        state_lines.append(f"[ข้อความตัวอย่างจากลิงก์ที่แนบ]: {safe_embed}")
+    # sticker names - sanitize
     if sticker_names:
-        state_lines.append(f"[สติกเกอร์ที่แนบ]: {', '.join(sticker_names)}")
-    # OCR text from images
+        safe_stickers = [_sanitize_user_content_for_prompt(name) for name in sticker_names]
+        state_lines.append(f"[สติกเกอร์ที่แนบ]: {', '.join(safe_stickers)}")
+    # OCR text from images - sanitize
     if ocr_text:
-        state_lines.append(f"[ข้อความที่ระบบ OCR อ่านได้จากรูปภาพ/GIF ที่ผู้ใช้ส่ง]: {ocr_text}")
-    # OCR text from video frames
+        safe_ocr = _sanitize_user_content_for_prompt(ocr_text)
+        state_lines.append(f"[ข้อความที่ระบบ OCR อ่านได้จากรูปภาพ/GIF ที่ผู้ใช้ส่ง]: {safe_ocr}")
+    # OCR text from video frames - sanitize
     if video_ocr_text:
-        state_lines.append(f"[ข้อความจากวิดีโอ]: {video_ocr_text}")
-    # message content (typed text)
+        safe_video = _sanitize_user_content_for_prompt(video_ocr_text)
+        state_lines.append(f"[ข้อความจากวิดีโอ]: {safe_video}")
+    # message content (typed text) - sanitize
     if message.content.strip():
-        state_lines.append(message.content)
+        safe_content = _sanitize_user_content_for_prompt(message.content)
+        state_lines.append(safe_content)
     # default when nothing at all
     if not embed_text and not sticker_names and not ocr_text and not video_ocr_text and not message.content.strip():
         state_lines.append("[ไม่มีข้อความและไม่มีสื่อภาพประกอบ]")
