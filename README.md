@@ -107,10 +107,10 @@ CUSTOM_API_3_MODEL=
 # Global timeout for all provider requests in seconds (default: 5.0)
 CUSTOM_API_TIMEOUT=5.0
 
-# Max tokens for AI responses (default: 1024 — Reasoning/Thinking models need
+# Max tokens for AI responses (default: 4096 — Reasoning/Thinking models need
 # enough budget to complete internal thinking before emitting JSON; too low
 # causes finish_reason="length" → empty/truncated content → silent POLITE 0.00)
-CUSTOM_API_MAX_TOKENS=1024
+CUSTOM_API_MAX_TOKENS=4096
 
 # Image moderation settings
 ENABLE_IMAGE_MODERATION=true
