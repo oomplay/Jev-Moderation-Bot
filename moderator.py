@@ -397,7 +397,8 @@ async def _extract_blocked_url(
         try:
             host = urlparse(url).hostname or ""
             host_lower = host.lower()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Error parsing URL hostname in moderator: %s", exc)
             continue
 
         # Check blocked domains
@@ -433,8 +434,8 @@ def _extract_invite_code(url: str) -> Optional[str]:
             path_parts = url.rstrip("/").split("/")
             if path_parts:
                 return path_parts[-1]
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Error extracting invite code from URL: %s", exc)
     return None
 
 
@@ -1423,8 +1424,8 @@ class MessageModerator:
                         "(NSFL/gore still enforced)",
                         message.channel.id,
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Error checking age-restricted channel: %s", exc)
 
         # ------------------------------------------------------------------
         # Extract OCR + NSFW/NSFL FIRST (before LLM) so we can skip LLM entirely

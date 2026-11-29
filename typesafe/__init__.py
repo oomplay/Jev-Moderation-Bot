@@ -589,8 +589,8 @@ class AsyncTypeSafe:
                     message = err_obj.get("message", str(err_obj)) if isinstance(err_obj, dict) else str(err_obj)
                 else:
                     message = str(body)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Error parsing error response body: %s", exc)
 
         if not message:
             message = getattr(resp, "text", "") or f"HTTP status {status}"

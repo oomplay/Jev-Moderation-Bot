@@ -254,7 +254,8 @@ def _is_discord_cdn_url(url: str) -> bool:
         if host.endswith(".discordapp.net") and host.startswith("images-ext-"):
             return True
         return False
-    except Exception:
+    except Exception as exc:
+        logger.warning("Error checking Discord CDN URL: %s", exc)
         return False
 
 
@@ -430,8 +431,8 @@ async def _init_media_temp_dir() -> None:
         if f.is_file():
             try:
                 f.unlink()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Error removing temp file %s: %s", f, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -729,26 +730,35 @@ async def _get_nsfw_session():
                 logger.exception("Failed to download NSFW model %s/%s: %s", NSFW_REPO_ID, NSFW_MODEL_FILENAME, e)
                 raise
 
-        # Quantize to INT8 on first run if int8 file does not exist
+        # Quantize to INT8 on first run if int8 file does not exist and onnx package is available
         if not int8_path.exists():
-            logger.info(
-                "Quantizing NSFW model to INT8 (first run only) — saved to %s",
-                int8_path,
-            )
-            try:
-                await asyncio.to_thread(
-                    lambda: __import__("onnxruntime.quantization").quantize_dynamic(
-                        model_input=str(model_path),
-                        model_output=str(int8_path),
-                        op_types_to_quantize=["MatMul", "Add", "Gemm", "Conv", "Relu"],
-                    )
-                )
-            except Exception as e:
-                # If quantization fails (unsupported node), fall back to FP32 model
-                logger.warning(
-                    "INT8 quantization failed (%s) — falling back to FP32 model %s", e, model_path
+            # Check if onnx package is available for quantization
+            import importlib.util
+            has_onnx = importlib.util.find_spec("onnx") is not None
+            if not has_onnx:
+                logger.info(
+                    "onnx package not available — loading FP32 model directly (no quantization)"
                 )
                 int8_path = model_path
+            else:
+                logger.info(
+                    "Quantizing NSFW model to INT8 (first run only) — saved to %s",
+                    int8_path,
+                )
+                try:
+                    await asyncio.to_thread(
+                        lambda: __import__("onnxruntime.quantization").quantize_dynamic(
+                            model_input=str(model_path),
+                            model_output=str(int8_path),
+                            op_types_to_quantize=["MatMul", "Add", "Gemm", "Conv", "Relu"],
+                        )
+                    )
+                except Exception as e:
+                    # If quantization fails (unsupported node), fall back to FP32 model
+                    logger.warning(
+                        "INT8 quantization failed (%s) — falling back to FP32 model %s", e, model_path
+                    )
+                    int8_path = model_path
 
         # Create ONNX Runtime InferenceSession with memory-saving options
         try:
@@ -760,7 +770,9 @@ async def _get_nsfw_session():
             raise
 
         _nsfw_session = session
-        logger.info("NSFW INT8 ONNX session loaded successfully from %s", int8_path)
+        # Log actual model type loaded (FP32 vs INT8)
+        model_type = "INT8" if int8_path != model_path else "FP32"
+        logger.info("NSFW %s ONNX session loaded successfully from %s", model_type, int8_path)
         return _nsfw_session
 
 
@@ -1181,12 +1193,12 @@ def process_video_on_disk(temp_path: str) -> Tuple[str, float, float]:
     finally:
         try:
             cap.release()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Error releasing video capture: %s", exc)
         try:
             os.unlink(temp_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Error removing temp video file: %s", exc)
 
 
 def _load_image_from_bytes(image_bytes: bytes) -> Optional[Image.Image]:
@@ -1238,7 +1250,8 @@ def _extract_frames_from_gif(image_bytes: bytes) -> List[Image.Image]:
                 buf.seek(0)
                 pil_frame = Image.open(buf)
                 frames.append(pil_frame)
-            except Exception:
+            except Exception as exc:
+                logger.warning("Error extracting GIF frame: %s", exc)
                 continue
         return frames
     except Exception as exc:

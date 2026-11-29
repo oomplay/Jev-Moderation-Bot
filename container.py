@@ -99,10 +99,12 @@ class ReplyView(discord.ui.LayoutView):
             if ThumbnailClass is not None:
                 try:
                     chosen_accessory = ThumbnailClass(thumbnail_url)
-                except Exception:
+                except Exception as exc:
+                    logger.warning("Thumbnail init failed (url): %s", exc)
                     try:
                         chosen_accessory = ThumbnailClass(media=thumbnail_url)
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning("Thumbnail init failed (media): %s", exc)
                         chosen_accessory = None
 
             if chosen_accessory is None:
@@ -110,7 +112,8 @@ class ReplyView(discord.ui.LayoutView):
                 if ImageClass is not None:
                     try:
                         chosen_accessory = ImageClass(thumbnail_url)
-                    except Exception:
+                    except Exception as exc:
+                        logger.warning("Image accessory init failed: %s", exc)
                         chosen_accessory = None
 
         if chosen_accessory is not None:

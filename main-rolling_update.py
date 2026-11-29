@@ -151,12 +151,22 @@ def _safe_extract_tar(tar_path: str, dest_dir: str) -> None:
             if _is_protected(member_path):
                 continue
 
-            # ป้องกัน Path Traversal (Zip Slip)
+            # ป้องกัน Path Traversal (Zip Slip) — ตรวจสอบ member.name โดยตรงก่อน join
+            if member_path.startswith("..") or member_path.startswith("/"):
+                print(f"[update] skip unsafe path traversal (absolute/parent ref): {member_path}")
+                continue
             target_path = os.path.join(dest_dir, member_path)
-            target_real = os.path.realpath(target_path)
-            dest_real = os.path.realpath(dest_dir)
-            if not target_real.startswith(dest_real + os.sep) and target_real != dest_real:
-                print(f"[update] skip unsafe path traversal: {member_path}")
+            target_abs = os.path.abspath(target_path)
+            dest_abs = os.path.abspath(dest_dir)
+            # ใช้ os.path.commonpath เพื่อตรวจสอบว่า target อยู่ใน dest_dir จริงๆ
+            try:
+                common = os.path.commonpath([target_abs, dest_abs])
+                if common != dest_abs:
+                    print(f"[update] skip unsafe path traversal (outside dest): {member_path}")
+                    continue
+            except ValueError:
+                # different drives on Windows, or other path errors
+                print(f"[update] skip unsafe path traversal (path error): {member_path}")
                 continue
 
             # สร้างโฟลเดอร์ถ้าเป็น directory

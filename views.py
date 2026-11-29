@@ -159,9 +159,20 @@ class AppealReasonModal(discord.ui.Modal, title="ยื่นอุทธรณ�
             value=self.reason.value[:500],
             inline=False,
         )
+        # Sanitize appeal text: strip control chars, limit length, escape @mentions
+        import re
+        raw_content = appeal["message_content"] or ""
+        # Remove control characters (except newline/tab)
+        clean_content = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', raw_content)
+        # Escape @everyone, @here, and fake links
+        clean_content = clean_content.replace("@everyone", "@\u200beveryone").replace("@here", "@\u200bhere")
+        clean_content = clean_content.replace("http://", "hxxp://").replace("https://", "hxxps://")
+        # Limit to 500 chars
+        clean_content = clean_content[:500] if clean_content else "(ไม่มีเนื้อหา)"
+
         embed.add_field(
             name="เนื้อหาข้อความที่ถูกลบ",
-            value=appeal["message_content"][:500],
+            value=clean_content,
             inline=False,
         )
         embed.set_footer(text=f"เซิร์ฟเวอร์: {guild.name} • Appeal System")
@@ -306,8 +317,8 @@ class AppealApproveButton(
                 f"✅ **คำร้องอุทธรณ์ของคุณได้รับการอนุมัติแล้ว** (Case #{self.case_id})\n"
                 f"แต้มความผิดถูกลดลงและถูกพักแชทถูกปลดแล้ว (ถ้ามี)"
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Error sending appeal approval DM: %s", exc)
 
         try:
             if interaction.message and interaction.message.embeds:
@@ -398,8 +409,8 @@ class AppealRejectButton(
                     f"❌ **คำร้องอุทธรณ์ของคุณไม่ผ่านการพิจารณา** (Case #{self.case_id})\n"
                     f"โทษเดิมยังคงมีผลตามเดิม"
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Error sending appeal rejection DM: %s", exc)
 
         try:
             if interaction.message and interaction.message.embeds:

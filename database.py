@@ -37,6 +37,10 @@ class Database:
     async def init_db(self) -> None:
         """Initialize all tables and indexes if they do not exist."""
         async with aiosqlite.connect(self.db_path) as db:
+            # Enable WAL mode, busy timeout, and synchronous=NORMAL for concurrency and safety
+            await db.execute("PRAGMA journal_mode=WAL;")
+            await db.execute("PRAGMA busy_timeout=5000;")
+            await db.execute("PRAGMA synchronous=NORMAL;")
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS guild_settings (
@@ -882,6 +886,10 @@ class Database:
 
         deleted = 0
         async with aiosqlite.connect(self.db_path) as db:
+            # Enable WAL mode, busy timeout, and synchronous=NORMAL for concurrency and safety
+            await db.execute("PRAGMA journal_mode=WAL;")
+            await db.execute("PRAGMA busy_timeout=5000;")
+            await db.execute("PRAGMA synchronous=NORMAL;")
             # ลบเฉพาะ user_messages ที่เก่ากว่า retention_days วัน
             # เก็บ moderation_feedback (Pardon examples) และ user_offenses ไว้ครบ
             cursor = await db.execute(

@@ -216,7 +216,8 @@ def _is_nickname_locally_blocked(nickname: str, guild_id: int) -> bool:
         try:
             host = urlparse(url).hostname or ""
             host_lower = host.lower()
-        except Exception:
+        except Exception as exc:
+            logger.warning("Error parsing URL hostname: %s", exc)
             continue
         for blocked in blocked_domains:
             if host_lower == blocked or host_lower.endswith("." + blocked):
@@ -355,8 +356,8 @@ async def _send_nickname_dm(member: discord.Member, nickname: str) -> None:
             f"เหตุผล: ชื่อเล่นมีเนื้อหาที่ไม่เหมาะสมหรือมีลิงก์ต้องห้าม\\n"
             f"หากคุณคิดว่าเกิดจากความผิดพลาด โปรดติดต่อผู้ดูแลระบบเซิร์ฟเวอร์",
         )
-    except Exception:
-        pass  # DMs may be closed
+    except Exception as exc:
+        logger.warning("Error sending nickname reset DM: %s", exc)  # DMs may be closed
 
 
 async def _post_nickname_mod_log(guild: discord.Guild, member: discord.Member, nickname: str) -> None:
@@ -756,14 +757,15 @@ def get_ram_usage_mb() -> float:
                     if len(parts) >= 2:
                         kb = int(parts[1])
                         return kb / 1024.0  # KB → MB
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("Error reading /proc/self/status for RAM: %s", exc)
     try:
         rusage = resource.getrusage(resource.RUSAGE_SELF)
         if sys.platform == "darwin":
             return rusage.ru_maxrss / (1024 * 1024)  # bytes → MB on macOS
         return rusage.ru_maxrss / 1024.0  # KB → MB on Linux
-    except Exception:
+    except Exception as exc:
+        logger.warning("Error getting resource usage: %s", exc)
         return 0.0
 
 
@@ -801,17 +803,18 @@ async def get_disk_usage_gb() -> float:
                     fpath = os.path.join(root, fname)
                     try:
                         total_bytes += os.stat(fpath, follow_symlinks=False).st_size
-                    except Exception:
-                        pass
-        except Exception:
-            pass
+                    except Exception as exc:
+                        logger.warning("Error stating file %s: %s", fpath, exc)
+        except Exception as exc:
+            logger.warning("Error walking directory for disk usage: %s", exc)
         return total_bytes / (1024 ** 3)  # bytes → GB
 
     try:
         gb = await asyncio.to_thread(_calc)
         _disk_usage_cache[target] = (now, gb)
         return gb
-    except Exception:
+    except Exception as exc:
+        logger.warning("Error calculating disk usage: %s", exc)
         return 0.0
 
 
@@ -1617,6 +1620,26 @@ async def update_command(interaction: discord.Interaction) -> None:
         ephemeral=True,
     )
 
+    # Cleanup before execv: close httpx client, release DB connection, remove temp files
+    try:
+        await typesafe_client.close()
+        logger.info("httpx.AsyncClient closed before update.")
+    except Exception as exc:
+        logger.warning("Error closing httpx client before update: %s", exc)
+
+    try:
+        await db_instance.close()
+        logger.info("Database connection closed before update.")
+    except Exception as exc:
+        logger.warning("Error closing database before update: %s", exc)
+
+    try:
+        import shutil
+        shutil.rmtree(config.MEDIA_TEMP_DIR, ignore_errors=True)
+        logger.info("Media temp directory cleaned before update.")
+    except Exception as exc:
+        logger.warning("Error cleaning media temp directory before update: %s", exc)
+
     try:
         await bot.close()
     except Exception as exc:
@@ -1679,7 +1702,8 @@ async def htop_cmd(interaction: discord.Interaction) -> None:
     try:
         _latency = float(bot.latency)
         ping_ms = 0 if _latency != _latency else round(_latency * 1000)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Error reading bot latency: %s", exc)
         ping_ms = 0
 
     embed = discord.Embed(

@@ -37,3 +37,9 @@ Thumbs.db
 # Rolling update
 .version_sha
 .pip-tmp/
+
+# Secrets and credentials (never commit)
+*.pem
+*.key
+credentials/
+secrets/
