@@ -1483,6 +1483,7 @@ class MessageModerator:
         # ตัดสินใจ (step ด้านล่าง) ไม่ใช่ข้ามการสแกน.
         # ------------------------------------------------------------------
         ocr_results: Optional[List[Tuple[str, float, float]]] = None
+        vision_images: Optional[List[str]] = None
         if self.enable_image_moderation:
             ocr_results = await extract_media_from_message(
                 message,
@@ -1526,7 +1527,8 @@ class MessageModerator:
 
         # Skip API call ONLY if: no text, no OCR text, AND NSFW < gray zone low
         # (considering skip_nsfw) AND NSFL < gray zone low — clean image.
-        if not message.content.strip() and not combined_ocr_text \
+        if (not VISION_GROSS_CHECK_ENABLED or not vision_images) \
+                and not message.content.strip() and not combined_ocr_text \
                 and effective_nsfw < NSFW_GRAY_ZONE_LOW and max_nsfl_score < NSFW_GRAY_ZONE_LOW:
             logger.info(
                 "Skip API call — clean image (nsfw=%.4f nsfl=%.4f < %.2f) and no text for message %s in guild %s",
