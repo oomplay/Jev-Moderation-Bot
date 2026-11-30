@@ -63,7 +63,6 @@ from config import (
     OCR_USER_RATE_WINDOW,
     OCR_WORKERS,
     STICKER_MODERATION_ENABLED,
-    VIDEO_MODERATION_ENABLED,
     VIDEO_SAMPLE_FRAMES,
     NSFL_SEVERE_THRESHOLD,
     NSFL_SUGGESTIVE_THRESHOLD,
@@ -986,13 +985,34 @@ async def download_image_bytes(
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.get(
                 url,
-                follow_redirects=True,
+                follow_redirects=False,
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                     "Referer": _get_smart_referer(url),
                     "Accept": "image/*",
                 },
             )
+            # Manual redirect handling with DNS Public IP check (max 3 hops)
+            redirect_count = 0
+            while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < 3:
+                location = resp.headers.get("Location")
+                if not location:
+                    logger.warning("Redirect response missing Location header: %s", url)
+                    return None
+                redirect_count += 1
+                # Validate redirect target URL
+                if not await _validate_url_no_ssrf(location):
+                    logger.warning("Blocked redirect to private/reserved IP (Anti-SSRF): %s", location)
+                    return None
+                resp = await client.get(
+                    location,
+                    follow_redirects=False,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "Referer": _get_smart_referer(location),
+                        "Accept": "image/*",
+                    },
+                )
             if resp.status_code != 200:
                 logger.warning("Failed to download image %s: HTTP %d", url, resp.status_code)
                 return None
@@ -1037,13 +1057,34 @@ async def download_video_to_disk(
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.get(
                 url,
-                follow_redirects=True,
+                follow_redirects=False,
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                     "Referer": _get_smart_referer(url),
                     "Accept": "video/*",
                 },
             )
+            # Manual redirect handling with DNS Public IP check (max 3 hops)
+            redirect_count = 0
+            while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < 3:
+                location = resp.headers.get("Location")
+                if not location:
+                    logger.warning("Redirect response missing Location header: %s", url)
+                    return None
+                redirect_count += 1
+                # Validate redirect target URL
+                if not await _validate_url_no_ssrf(location):
+                    logger.warning("Blocked redirect to private/reserved IP (Anti-SSRF): %s", location)
+                    return None
+                resp = await client.get(
+                    location,
+                    follow_redirects=False,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "Referer": _get_smart_referer(location),
+                        "Accept": "video/*",
+                    },
+                )
             if resp.status_code != 200:
                 logger.warning("Failed to download video %s: HTTP %d", url, resp.status_code)
                 return None
@@ -1427,13 +1468,14 @@ async def extract_video_from_message(
     timeout: float = 5.0,
     max_size_mb: int = 12,
     user_id: Optional[int] = None,
+    video_moderation_enabled: bool = True,
 ) -> List[Tuple[str, float, float, Optional[str]]]:
     """ดึงวิดีโอจาก message.attachments, ดาวน์โหลดลงดิสก์, ประมวลผลเฟรมทีละเฟรม.
 
     คืนค่า list of (ocr_text, nsfw_score, nsfl_score, storyboard_uri_or_None) — หนึ่งรายการต่อวิดีโอ.
     ใช้ disk-streaming architecture: ไม่เก็บไบต์วิดีโอทั้งก้อนใน RAM.
     """
-    if not VIDEO_MODERATION_ENABLED:
+    if not video_moderation_enabled:
         return []
 
     results: List[Tuple[str, float, float, Optional[str]]] = []
@@ -1790,13 +1832,33 @@ async def _fetch_og_image_url(
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.get(
                 url,
-                follow_redirects=True,
+                follow_redirects=False,
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                     "Referer": _get_smart_referer(url),
                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 },
             )
+            # Manual redirect handling with DNS Public IP check (max 3 hops)
+            redirect_count = 0
+            while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < 3:
+                location = resp.headers.get("Location")
+                if not location:
+                    logger.warning("Redirect response missing Location header: %s", url)
+                    return None
+                redirect_count += 1
+                if not await _validate_url_no_ssrf(location):
+                    logger.warning("Blocked redirect to private/reserved IP (Anti-SSRF): %s", location)
+                    return None
+                resp = await client.get(
+                    location,
+                    follow_redirects=False,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "Referer": _get_smart_referer(location),
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    },
+                )
             if resp.status_code != 200:
                 logger.warning("Failed to fetch OG from %s: HTTP %d", url, resp.status_code)
                 return None
@@ -1842,13 +1904,33 @@ async def _download_image_with_ssrf_check(
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.get(
                 url,
-                follow_redirects=True,
+                follow_redirects=False,
                 headers={
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                     "Referer": _get_smart_referer(url),
                     "Accept": "image/*",
                 },
             )
+            # Manual redirect handling with DNS Public IP check (max 3 hops)
+            redirect_count = 0
+            while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < 3:
+                location = resp.headers.get("Location")
+                if not location:
+                    logger.warning("Redirect response missing Location header: %s", url)
+                    return None
+                redirect_count += 1
+                if not await _validate_url_no_ssrf(location):
+                    logger.warning("Blocked redirect to private/reserved IP (Anti-SSRF): %s", location)
+                    return None
+                resp = await client.get(
+                    location,
+                    follow_redirects=False,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                        "Referer": _get_smart_referer(location),
+                        "Accept": "image/*",
+                    },
+                )
             if resp.status_code != 200:
                 logger.warning("Failed to download image %s: HTTP %d", url, resp.status_code)
                 return None

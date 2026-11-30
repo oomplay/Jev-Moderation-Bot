@@ -1869,44 +1869,40 @@ async def test_video_nsfw_triggers_moderation_no_llm_api(db: Database):
     import config
     import moderator
     import media_utils
-    orig_video = config.VIDEO_MODERATION_ENABLED
-    config.VIDEO_MODERATION_ENABLED = True
     media_utils._video_cache.clear()
 
-    try:
-        client = AsyncMock(spec=AsyncTypeSafe)
-        client.model = "jev-latest"
-        mod = MessageModerator(client=client, db=db)
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    mod = MessageModerator(client=client, db=db)
+    mod.video_moderation_enabled = True
 
-        guild_id = 100
-        author_id = 200
+    guild_id = 100
+    author_id = 200
 
-        mod_channel = AsyncMock(spec=discord.TextChannel)
-        mod_channel.id = 999
-        mod_channel.send = AsyncMock()
-        perms = MagicMock(spec=discord.Permissions)
-        perms.view_channel = True
-        perms.send_messages = True
-        perms.embed_links = True
-        perms.administrator = False
-        mod_channel.permissions_for = MagicMock(return_value=perms)
-        await db.set_mod_log_channel(guild_id, 999)
+    mod_channel = AsyncMock(spec=discord.TextChannel)
+    mod_channel.id = 999
+    mod_channel.send = AsyncMock()
+    perms = MagicMock(spec=discord.Permissions)
+    perms.view_channel = True
+    perms.send_messages = True
+    perms.embed_links = True
+    perms.administrator = False
+    mod_channel.permissions_for = MagicMock(return_value=perms)
+    await db.set_mod_log_channel(guild_id, 999)
 
-        msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
-        msg.channel.id = 300
-        msg.channel.is_nsfw = MagicMock(return_value=False)
-        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+    msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
+    msg.channel.id = 300
+    msg.channel.is_nsfw = MagicMock(return_value=False)
+    msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
-        with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("ข้อความในวิดีโอ", 0.85, 0.0, None)]):
-            was_moderated = await mod.handle_message(msg)
+    with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
+               return_value=[("ข้อความในวิดีโอ", 0.85, 0.0, None)]):
+        was_moderated = await mod.handle_message(msg)
 
-        assert was_moderated is True
-        msg.delete.assert_called_once()
-        client.evaluate.assert_not_called()
-        assert await db.get_active_offense_count(guild_id, author_id) == 1
-    finally:
-        config.VIDEO_MODERATION_ENABLED = orig_video
+    assert was_moderated is True
+    msg.delete.assert_called_once()
+    client.evaluate.assert_not_called()
+    assert await db.get_active_offense_count(guild_id, author_id) == 1
 
 
 @pytest.mark.asyncio
@@ -1915,43 +1911,39 @@ async def test_video_clean_no_nsfw_allows_through(db: Database):
     import config
     import moderator
     import media_utils
-    orig_video = config.VIDEO_MODERATION_ENABLED
-    config.VIDEO_MODERATION_ENABLED = True
     media_utils._video_cache.clear()
 
-    try:
-        client = AsyncMock(spec=AsyncTypeSafe)
-        client.model = "jev-latest"
-        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
-        mod = MessageModerator(client=client, db=db)
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+    mod = MessageModerator(client=client, db=db)
+    mod.video_moderation_enabled = True
 
-        guild_id = 100
-        author_id = 200
+    guild_id = 100
+    author_id = 200
 
-        mod_channel = AsyncMock(spec=discord.TextChannel)
-        mod_channel.id = 999
-        mod_channel.send = AsyncMock()
-        perms = MagicMock(spec=discord.Permissions)
-        perms.view_channel = True
-        perms.send_messages = True
-        perms.embed_links = True
-        perms.administrator = False
-        mod_channel.permissions_for = MagicMock(return_value=perms)
-        await db.set_mod_log_channel(guild_id, 999)
+    mod_channel = AsyncMock(spec=discord.TextChannel)
+    mod_channel.id = 999
+    mod_channel.send = AsyncMock()
+    perms = MagicMock(spec=discord.Permissions)
+    perms.view_channel = True
+    perms.send_messages = True
+    perms.embed_links = True
+    perms.administrator = False
+    mod_channel.permissions_for = MagicMock(return_value=perms)
+    await db.set_mod_log_channel(guild_id, 999)
 
-        msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
-        msg.channel.id = 300
-        msg.channel.is_nsfw = MagicMock(return_value=False)
-        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+    msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="")
+    msg.channel.id = 300
+    msg.channel.is_nsfw = MagicMock(return_value=False)
+    msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
-        with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("", 0.10, 0.0, None)]):
-            was_moderated = await mod.handle_message(msg)
+    with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
+               return_value=[("", 0.10, 0.0, None)]):
+        was_moderated = await mod.handle_message(msg)
 
-        assert was_moderated is False
-        msg.delete.assert_not_called()
-    finally:
-        config.VIDEO_MODERATION_ENABLED = orig_video
+    assert was_moderated is False
+    msg.delete.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -2007,47 +1999,43 @@ async def test_video_ocr_text_in_state_summary(db: Database):
     """(จ2) ข้อความ OCR จากวิดีโอปรากฏใน state_summary."""
     import config
     import moderator
-    orig_video = config.VIDEO_MODERATION_ENABLED
-    config.VIDEO_MODERATION_ENABLED = True
 
-    try:
-        client = AsyncMock(spec=AsyncTypeSafe)
-        client.model = "jev-latest"
-        client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
-        mod = MessageModerator(client=client, db=db)
+    client = AsyncMock(spec=AsyncTypeSafe)
+    client.model = "jev-latest"
+    client.evaluate = AsyncMock(return_value=make_typesafe_response("POLITE", 0.99, 0.01))
+    mod = MessageModerator(client=client, db=db)
+    mod.video_moderation_enabled = True
 
-        guild_id = 100
-        author_id = 200
+    guild_id = 100
+    author_id = 200
 
-        mod_channel = AsyncMock(spec=discord.TextChannel)
-        mod_channel.id = 999
-        mod_channel.send = AsyncMock()
-        perms = MagicMock(spec=discord.Permissions)
-        perms.view_channel = True
-        perms.send_messages = True
-        perms.embed_links = True
-        perms.administrator = False
-        mod_channel.permissions_for = MagicMock(return_value=perms)
-        await db.set_mod_log_channel(guild_id, 999)
+    mod_channel = AsyncMock(spec=discord.TextChannel)
+    mod_channel.id = 999
+    mod_channel.send = AsyncMock()
+    perms = MagicMock(spec=discord.Permissions)
+    perms.view_channel = True
+    perms.send_messages = True
+    perms.embed_links = True
+    perms.administrator = False
+    mod_channel.permissions_for = MagicMock(return_value=perms)
+    await db.set_mod_log_channel(guild_id, 999)
 
-        msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="สวัสดีครับทุกคน นี่คือข้อความทดสอบวิดีโอ")
-        msg.channel.id = 300
-        msg.channel.is_nsfw = MagicMock(return_value=False)
-        msg.guild.get_channel = MagicMock(return_value=mod_channel)
+    msg = make_mock_message(guild_id=guild_id, author_id=author_id, content="สวัสดีครับทุกคน นี่คือข้อความทดสอบวิดีโอ")
+    msg.channel.id = 300
+    msg.channel.is_nsfw = MagicMock(return_value=False)
+    msg.guild.get_channel = MagicMock(return_value=mod_channel)
 
-        with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
-                   return_value=[("คำด่าที่พบในวิดีโอ", 0.10, 0.0, None)]):
-            was_moderated = await mod.handle_message(msg)
+    with patch("moderator.extract_video_from_message", new_callable=AsyncMock,
+               return_value=[("คำด่าที่พบในวิดีโอ", 0.10, 0.0, None)]):
+        was_moderated = await mod.handle_message(msg)
 
-        assert was_moderated is False
-        assert client.evaluate.call_count >= 1, "client.evaluate ควรถูกเรียก"
-        call_args = client.evaluate.call_args
-        kwargs = call_args[1] if call_args[1] else {}
-        state_arg = kwargs.get("state", "")
-        assert "คำด่าที่พบในวิดีโอ" in state_arg, "ข้อความ OCR จากวิดีโอควรปรากฏใน state_summary"
-        assert "[ข้อความจากวิดีโอ]" in state_arg, "ควรมีแท็ก [ข้อความจากวิดีโอ] ใน state_summary"
-    finally:
-        config.VIDEO_MODERATION_ENABLED = orig_video
+    assert was_moderated is False
+    assert client.evaluate.call_count >= 1, "client.evaluate ควรถูกเรียก"
+    call_args = client.evaluate.call_args
+    kwargs = call_args[1] if call_args[1] else {}
+    state_arg = kwargs.get("state", "")
+    assert "คำด่าที่พบในวิดีโอ" in state_arg, "ข้อความ OCR จากวิดีโอควรปรากฏใน state_summary"
+    assert "[ข้อความจากวิดีโอ]" in state_arg, "ควรมีแท็ก [ข้อความจากวิดีโอ] ใน state_summary"
 
 
 # ---------------------------------------------------------------------------

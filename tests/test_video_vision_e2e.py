@@ -15,29 +15,34 @@ logger = logging.getLogger(__name__)
 
 
 @pytest.fixture(autouse=True)
-def cleanup_media_caches():
-    """Clear all media caches before/after each test to prevent isolation failures."""
+def cleanup_all_caches():
+    """Clear all media and moderator caches before/after each test to prevent isolation failures."""
     import media_utils
+    import moderator
+    
+    # Clear media caches
     media_utils._video_cache.clear()
     media_utils._nsfw_cache.clear()
     media_utils._ocr_cache.clear()
+    
+    # Clear moderator caches
+    moderator._PUNISHED_MESSAGE_LRU.clear()
+    moderator._GUILD_INVITES_TTL_CACHE.clear()
+    moderator._FLOOD_ALREADY_CHECKED.clear()
+    
+    # Clear message locks
+    moderator._message_locks.clear()
+    
     yield
+    
+    # Clear again after test
     media_utils._video_cache.clear()
     media_utils._nsfw_cache.clear()
     media_utils._ocr_cache.clear()
-
-
-@pytest.fixture(autouse=True)
-def cleanup_media_caches():
-    """Clear all media caches before/after each test to prevent isolation failures."""
-    import media_utils
-    media_utils._video_cache.clear()
-    media_utils._nsfw_cache.clear()
-    media_utils._ocr_cache.clear()
-    yield
-    media_utils._video_cache.clear()
-    media_utils._nsfw_cache.clear()
-    media_utils._ocr_cache.clear()
+    moderator._PUNISHED_MESSAGE_LRU.clear()
+    moderator._GUILD_INVITES_TTL_CACHE.clear()
+    moderator._FLOOD_ALREADY_CHECKED.clear()
+    moderator._message_locks.clear()
 
 
 
@@ -123,11 +128,10 @@ async def test_handle_message_video_calls_llm_and_deletes(
 
     # Mock the locally imported names in moderator module
     import moderator
-    moderator.ENABLE_IMAGE_MODERATION = True
-    moderator.VIDEO_MODERATION_ENABLED = True
 
     bot = MessageModerator(client=MagicMock())
     bot.enable_image_moderation = True
+    bot.video_moderation_enabled = True
     bot.max_images_per_message = 2
     bot.max_image_file_size = 8_388_608
     bot.db = MagicMock()
@@ -181,12 +185,11 @@ async def test_skip_api_call_not_triggered_with_vision_images(
     storyboard_uri = f"data:image/jpeg;base64,{mock_storyboard_b64}"
 
     import moderator
-    moderator.ENABLE_IMAGE_MODERATION = True
-    moderator.VIDEO_MODERATION_ENABLED = True
 
     bot = MessageModerator(client=MagicMock())
-    moderator.VISION_GROSS_CHECK_ENABLED = True
+    config.VISION_GROSS_CHECK_ENABLED = True
     bot.enable_image_moderation = True
+    bot.video_moderation_enabled = True
     bot.db = MagicMock()
     bot.db.get_guild_settings = AsyncMock(return_value=mock_guild_settings)
     bot.db.get_user_offenses = AsyncMock(return_value=[])
@@ -232,12 +235,11 @@ async def test_logger_shows_vision_check_before_api_call(
     storyboard_uri = f"data:image/jpeg;base64,{mock_storyboard_b64}"
 
     import moderator
-    moderator.ENABLE_IMAGE_MODERATION = True
-    moderator.VIDEO_MODERATION_ENABLED = True
 
     bot = MessageModerator(client=MagicMock())
-    moderator.VISION_GROSS_CHECK_ENABLED = True
+    config.VISION_GROSS_CHECK_ENABLED = True
     bot.enable_image_moderation = True
+    bot.video_moderation_enabled = True
     bot.db = MagicMock()
     bot.db.get_guild_settings = AsyncMock(return_value=mock_guild_settings)
     bot.db.get_user_offenses = AsyncMock(return_value=[])
@@ -399,18 +401,21 @@ async def test_pixiv_referer_with_markdown_link():
         response.raise_for_status = MagicMock()
         return response
     
-    with patch("httpx.AsyncClient") as MockClient:
+    with patch("media_utils.httpx.AsyncClient") as MockClient:
         mock_client = MagicMock()
         mock_client.get = mock_get
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=None)
         MockClient.return_value = mock_client
         
-        # Test with Markdown-style URL (already cleaned by extract_urls_from_message)
-        pixiv_url = "https://i.pximg.net/img-master/img/2026/08/15/19/18/53/148461808_p0.jpg"
-        result = await download_image_bytes(pixiv_url)
-        
-        assert captured_headers['headers'] is not None
-        assert captured_headers['headers'].get('Referer') == 'https://www.pixiv.net/'
-        assert 'Mozilla' in captured_headers['headers'].get('User-Agent', '')
+        with patch("media_utils._validate_url_no_ssrf", return_value=True):
+            # Test with Markdown-style URL (already cleaned by extract_urls_from_message)
+            pixiv_url = "https://i.pximg.net/img-master/img/2026/08/15/19/18/53/148461808_p0.jpg"
+            result = await download_image_bytes(pixiv_url)
+            
+            assert captured_headers['headers'] is not None
+            assert captured_headers['headers'].get('Referer') == 'https://www.pixiv.net/'
+            assert 'Mozilla' in captured_headers['headers'].get('User-Agent', '')
 
 
 @pytest.mark.asyncio

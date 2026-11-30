@@ -36,7 +36,6 @@ from config import (
     NSFL_SEVERE_THRESHOLD,
     OFFENSE_DECAY_DAYS,
     STICKER_MODERATION_ENABLED,
-    VIDEO_MODERATION_ENABLED,
     VIDEO_SAMPLE_FRAMES,
     VISION_GROSS_CHECK_ENABLED,
     VISION_API_MODEL,
@@ -64,6 +63,7 @@ logger = logging.getLogger("moderator")
 # ---------------------------------------------------------------------------
 _message_locks: "dict[int, asyncio.Lock]" = {}
 _message_locks_guard = asyncio.Lock()
+_MESSAGE_LOCKS_MAX = 2000
 _PUNISHED_MESSAGE_LRU: "OrderedDict[int, None]" = OrderedDict()
 _PUNISHED_MESSAGE_MAX = 512
 _punished_lru_guard = asyncio.Lock()
@@ -76,6 +76,25 @@ async def _get_message_lock(message_id: int) -> asyncio.Lock:
             lock = asyncio.Lock()
             _message_locks[message_id] = lock
         return lock
+
+
+async def _prune_message_locks() -> None:
+    """Prune old message locks while skipping currently locked ones.
+    
+    Prevents unbounded memory growth when bot runs 24/7 for months.
+    Skips locks where lock.locked() is True to avoid breaking in-flight operations.
+    """
+    async with _message_locks_guard:
+        if len(_message_locks) <= _MESSAGE_LOCKS_MAX:
+            return
+        to_remove: "list[int]" = []
+        for mid, lock in _message_locks.items():
+            if not lock.locked():
+                to_remove.append(mid)
+                if len(_message_locks) - len(to_remove) <= _MESSAGE_LOCKS_MAX // 2:
+                    break
+        for mid in to_remove:
+            _message_locks.pop(mid, None)
 
 
 async def _is_message_punished(message_id: int) -> bool:
@@ -842,6 +861,7 @@ class MessageModerator:
         db: Database = db_instance,
         consecutive_failure_threshold: int = 3,
         enable_image_moderation: bool = True,
+        video_moderation_enabled: bool = True,
         max_images_per_message: int = 2,
         max_image_file_size: int = 8_388_608,
         image_max_dimension: int = 512,
@@ -851,6 +871,7 @@ class MessageModerator:
         self.db = db
         self.consecutive_failure_threshold = consecutive_failure_threshold
         self.enable_image_moderation = enable_image_moderation
+        self.video_moderation_enabled = video_moderation_enabled
         self.max_images_per_message = max_images_per_message
         self.max_image_file_size = max_image_file_size
         self.image_max_dimension = image_max_dimension
@@ -1409,6 +1430,7 @@ class MessageModerator:
             # messages are already tracked by _PUNISHED_MESSAGE_LRU mid-air dedup.
             _FLOOD_ALREADY_CHECKED.add(message.id)
             _flood_prune_if_needed()
+            await _prune_message_locks()
 
         # 3. STRICT: skip messages in mod_log_channel_id channel (before OCR and API)
         if settings.mod_log_channel_id and message.channel.id == settings.mod_log_channel_id:
@@ -1439,12 +1461,13 @@ class MessageModerator:
         # ตรวจสอบวิดีโอแนบและสติกเกอร์ก่อนเรียก LLM API
         # ------------------------------------------------------------------
         # Process video attachments (disk-streaming, Semaphore(1))
-        if ENABLE_IMAGE_MODERATION and VIDEO_MODERATION_ENABLED:
+        if self.enable_image_moderation and self.video_moderation_enabled:
             video_ocr_results = await extract_video_from_message(
                 message,
                 timeout=5.0,
                 max_size_mb=MAX_VIDEO_SIZE_MB,
                 user_id=message.author.id,
+                video_moderation_enabled=self.video_moderation_enabled,
             )
             if video_ocr_results:
                 combined_video_text = " ".join(t for t, _, _, _ in video_ocr_results if t).strip()
@@ -1471,7 +1494,7 @@ class MessageModerator:
         has_attachments = bool(message.attachments)
         has_embeds = bool(message.embeds)
         has_stickers = bool(getattr(message, "stickers", None))
-        has_url = "http://" in (message.content or "") or "https://" in (message.content or "")
+        has_url = "http://" in (message.content or "").lower() or "https://" in (message.content or "").lower()
         if message.content.strip() and _is_locally_safe_content(message.content) and not has_attachments and not has_embeds and not has_stickers and not has_url:
             logger.debug(
                 "Skip API call — locally safe content: %r", message.content[:80]
@@ -1670,23 +1693,23 @@ class MessageModerator:
                 # ร่วมกับข้อความในรอบเดียว ตรวจภาพอุจาดตาไร้ตัวอักษรได้โดยไม่เสีย API เบิ้ล
                 vision_images = await self._collect_vision_uris(message, existing_vision_uris=vision_images)
 
-                # Log Vision check before API call
+                # Log Vision check before API call and evaluate only when vision images exist
                 if vision_images:
                     logger.info(
                         "Sending Vision check to LLM (vision_images=%d, max_nsfw=%.4f, max_nsfl=%.4f)",
                         len(vision_images), max_nsfw_score, max_nsfl_score,
                     )
 
-                response, state_summary, ocr_texts_from_api, _nsfw_api, _nsfl_api = await self.evaluate_message(
-                    message, settings,
-                    precomputed_ocr_results=ocr_results,
-                    sticker_names=sticker_names,
-                    video_ocr_text=video_ocr_text,
-                    vision_images=vision_images,
-                )
-                max_nsfw_score = max(max_nsfw_score, _nsfw_api or 0.0)
-                max_nsfl_score = max(max_nsfl_score, _nsfl_api or 0.0)
-                ocr_texts = ocr_texts_from_api or []
+                    response, state_summary, ocr_texts_from_api, _nsfw_api, _nsfl_api = await self.evaluate_message(
+                        message, settings,
+                        precomputed_ocr_results=ocr_results,
+                        sticker_names=sticker_names,
+                        video_ocr_text=video_ocr_text,
+                        vision_images=vision_images,
+                    )
+                    max_nsfw_score = max(max_nsfw_score, _nsfw_api or 0.0)
+                    max_nsfl_score = max(max_nsfl_score, _nsfl_api or 0.0)
+                    ocr_texts = ocr_texts_from_api or []
             except Exception as exc:
                 logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
                 await self._handle_evaluation_failure(guild, settings, exc)

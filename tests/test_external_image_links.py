@@ -125,12 +125,9 @@ def test_is_public_ip():
 async def test_skip_api_call_not_triggered_with_video_storyboard(mock_storyboard_b64):
     """Test video with nsfl=0.05 and no text sends storyboard to evaluate_message."""
     storyboard_uri = f"data:image/jpeg;base64,{mock_storyboard_b64}"
-    import moderator
-    moderator.ENABLE_IMAGE_MODERATION = True
-    moderator.VIDEO_MODERATION_ENABLED = True
-    moderator.VISION_GROSS_CHECK_ENABLED = True
     bot = MessageModerator(client=MagicMock())
     bot.enable_image_moderation = True
+    bot.video_moderation_enabled = True
     mock_settings = MagicMock()
     mock_settings.tier2_threshold = 0.5
     mock_settings.tier1_threshold = 0.7
@@ -168,23 +165,24 @@ async def test_skip_api_call_not_triggered_with_video_storyboard(mock_storyboard
     message.embeds = []
     message.stickers = []
     message.delete = AsyncMock()
-    with patch("moderator.extract_video_from_message") as mock_extract_video:
-        mock_extract_video.return_value = [("", 0.0, 0.05, storyboard_uri)]
-        with patch("moderator.extract_media_from_message") as mock_extract_media:
-            mock_extract_media.return_value = []
-            with patch.object(bot, "evaluate_message") as mock_evaluate:
-                mock_politeness = MagicMock()
-                mock_politeness.choice = "POLITE"
-                mock_politeness.confidence = 0.8
-                mock_politeness.probabilities = {}
-                mock_response = MagicMock()
-                mock_response.questions = {
-                    "politeness_classification": mock_politeness,
-                    "requires_immediate_action": None,
-                }
-                mock_evaluate.return_value = (mock_response, "", [], 0.0, 0.05)
-                result = await bot.handle_message(message)
-                mock_evaluate.assert_called_once()
+    with patch("config.VISION_GROSS_CHECK_ENABLED", True):
+        with patch("moderator.extract_video_from_message") as mock_extract_video:
+            mock_extract_video.return_value = [("", 0.0, 0.05, storyboard_uri)]
+            with patch("moderator.extract_media_from_message") as mock_extract_media:
+                mock_extract_media.return_value = []
+                with patch.object(bot, "evaluate_message") as mock_evaluate:
+                    mock_politeness = MagicMock()
+                    mock_politeness.choice = "POLITE"
+                    mock_politeness.confidence = 0.8
+                    mock_politeness.probabilities = {}
+                    mock_response = MagicMock()
+                    mock_response.questions = {
+                        "politeness_classification": mock_politeness,
+                        "requires_immediate_action": None,
+                    }
+                    mock_evaluate.return_value = (mock_response, "", [], 0.0, 0.05)
+                    result = await bot.handle_message(message)
+                    mock_evaluate.assert_called_once()
                 call_kwargs = mock_evaluate.call_args[1]
                 assert "vision_images" in call_kwargs
                 assert call_kwargs["vision_images"] is not None
