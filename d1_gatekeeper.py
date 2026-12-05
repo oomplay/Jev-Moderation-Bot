@@ -71,6 +71,10 @@ class D1GateResult:
     confidence: float = 0.0
     #: choice ที่ d1 เลือก (POLITE / IMPOLITE / SEVERE_TOXIC) ถ้ามี
     choice: Optional[str] = None
+    #: ความน่าจะเป็นรวมของคำหยาบ: P(IMPOLITE) + P(SEVERE_TOXIC)
+    #: โมเดลแบ่งความน่าจะระหว่างสองคลาสนี้อย่างละครึ่ง ทำให้ confidence
+    #: เดี่ยวเหลือ ~0.48-0.57 แม้ผลรวมความผิดจะสูงมาก
+    toxic_prob: float = 0.0
     #: raw answers จากปลายทาง (ไว้ debug)
     answers: Dict[str, Any] = field(default_factory=dict)
 
@@ -78,6 +82,11 @@ class D1GateResult:
     def should_skip_big_llm(self) -> bool:
         """True เมื่อด่านนี้ตัดสินได้ชัดเจน (ไม่ต้องเรียก AI ตัวใหญ่)"""
         return self.verdict in (D1Verdict.SAFE, D1Verdict.PUNISH)
+
+    @property
+    def is_toxic(self) -> bool:
+        """True เมื่อด่านนี้ชี้ว่าเนื้อหาอยู่ในฝั่งคำหยาบ (IMPOLITE/SEVERE_TOXIC)"""
+        return self.choice in ("IMPOLITE", "SEVERE_TOXIC")
 
 
 
@@ -230,6 +239,7 @@ class D1Gatekeeper:
         safe_confidence_min: Optional[float] = None,
         auto_punish_noul_min: Optional[float] = None,
         auto_punish_confidence_min: Optional[float] = None,
+        auto_punish_toxic_prob_min: Optional[float] = None,
         circuit_threshold: Optional[int] = None,
         circuit_cooldown_seconds: Optional[float] = None,
         max_upload_bytes: Optional[int] = None,
@@ -249,6 +259,11 @@ class D1Gatekeeper:
             auto_punish_confidence_min
             if auto_punish_confidence_min is not None
             else config.D1_AUTO_PUNISH_CONFIDENCE_MIN
+        )
+        self.auto_punish_toxic_prob_min = (
+            auto_punish_toxic_prob_min
+            if auto_punish_toxic_prob_min is not None
+            else config.D1_AUTO_PUNISH_TOXIC_PROB_MIN
         )
         self.max_upload_bytes = (
             max_upload_bytes if max_upload_bytes is not None else config.D1_MAX_UPLOAD_BYTES
@@ -303,9 +318,18 @@ class D1Gatekeeper:
 
         โซนปลอดภัย: choice == POLITE และ noul <= D1_SAFE_NOUL_MAX
                     และ confidence >= D1_SAFE_CONFIDENCE_MIN
-        โซนผิดกฎ: noul >= D1_AUTO_PUNISH_NOUL_MIN
-                    และ confidence >= D1_AUTO_PUNISH_CONFIDENCE_MIN
+        โซนผิดกฎ: choice in (IMPOLITE, SEVERE_TOXIC)
+                    และ noul >= D1_AUTO_PUNISH_NOUL_MIN
+                    และ (confidence >= D1_AUTO_PUNISH_CONFIDENCE_MIN
+                         หรือ toxic_prob >= D1_AUTO_PUNISH_TOXIC_PROB_MIN)
         อื่น ๆ (โซนก้ำกึ่ง) → DEFER ให้ AI ตัวใหญ่ตัดสิน
+
+        หมายเหตุเรื่อง toxic_prob:
+            โมเดลมักแบ่งความน่าจะระหว่าง IMPOLITE กับ SEVERE_TOXIC อย่างละครึ่ง
+            (เช่น 0.48 / 0.47) ทำให้ ``confidence`` เดี่ยวเหลือต่ำมาก แม้ผลรวม
+            ความผิดจะสูงถึง ~0.95 — การใช้แค่ confidence จึงทำให้ข้อความหยาบ
+            จริงหลุดเป็น DEFER ไปให้ AI ตัวใหญ่ตัดสิน (แพง + ช้า) การรวม
+            toxic_prob = P(IMPOLITE) + P(SEVERE_TOXIC) ช่วยให้จับได้ทันที
         """
         politeness = answers.get(D1_QUESTION_ID_POLITENESS) or {}
         action = answers.get(D1_QUESTION_ID_ACTION) or {}
@@ -320,17 +344,30 @@ class D1Gatekeeper:
         except (TypeError, ValueError):
             noul = 0.0
 
+        # toxic_prob = P(IMPOLITE) + P(SEVERE_TOXIC) จาก probabilities
+        toxic_prob = self._extract_toxic_prob(politeness)
+
         # โซนผิดกฎชัดเจน — ลงโทษทันที (ไม่เรียก AI ตัวใหญ่)
-        if noul >= self.auto_punish_noul_min and confidence >= self.auto_punish_confidence_min:
-            return D1GateResult(
-                verdict=D1Verdict.PUNISH,
-                reason=(
+        if self._is_clear_violation(choice, noul, confidence, toxic_prob):
+            if confidence >= self.auto_punish_confidence_min:
+                reason = (
                     f"d1 clear violation (noul={noul:.2f}>={self.auto_punish_noul_min:.2f}, "
                     f"confidence={confidence:.2f}>={self.auto_punish_confidence_min:.2f})"
-                ),
+                )
+            else:
+                reason = (
+                    f"d1 clear violation via toxic_prob "
+                    f"(noul={noul:.2f}>={self.auto_punish_noul_min:.2f}, "
+                    f"toxic_prob={toxic_prob:.2f}>={self.auto_punish_toxic_prob_min:.2f}, "
+                    f"confidence={confidence:.2f})"
+                )
+            return D1GateResult(
+                verdict=D1Verdict.PUNISH,
+                reason=reason,
                 noul=noul,
                 confidence=confidence,
                 choice=choice,
+                toxic_prob=toxic_prob,
                 answers=dict(answers),
             )
 
@@ -349,6 +386,7 @@ class D1Gatekeeper:
                 noul=noul,
                 confidence=confidence,
                 choice=choice,
+                toxic_prob=toxic_prob,
                 answers=dict(answers),
             )
 
@@ -356,12 +394,60 @@ class D1Gatekeeper:
             verdict=D1Verdict.DEFER,
             reason=(
                 f"d1 ambiguous zone (choice={choice}, noul={noul:.2f}, "
-                f"confidence={confidence:.2f})"
+                f"confidence={confidence:.2f}, toxic_prob={toxic_prob:.2f})"
             ),
             noul=noul,
             confidence=confidence,
             choice=choice,
+            toxic_prob=toxic_prob,
             answers=dict(answers),
+        )
+
+    @staticmethod
+    def _extract_toxic_prob(politeness: Mapping[str, Any]) -> float:
+        """คำนวณ toxic_prob = P(IMPOLITE) + P(SEVERE_TOXIC) จาก probabilities
+
+        คืน 0.0 เมื่อไม่มี field ``probabilities`` ที่ใช้คำนวณได้
+        """
+        raw_probs = politeness.get("probabilities")
+        if not isinstance(raw_probs, Mapping):
+            return 0.0
+        total = 0.0
+        found = False
+        for key in ("IMPOLITE", "SEVERE_TOXIC"):
+            if key not in raw_probs:
+                continue
+            found = True
+            try:
+                total += float(raw_probs[key])
+            except (TypeError, ValueError):
+                continue
+        if not found:
+            return 0.0
+        return max(0.0, min(1.0, total))
+
+    def _is_clear_violation(
+        self,
+        choice: Optional[str],
+        noul: float,
+        confidence: float,
+        toxic_prob: float,
+    ) -> bool:
+        """ตรวจว่าเป็นการละเมิดชัดเจนหรือไม่
+
+        เงื่อนไข (ครบทุกข้อ):
+          1. choice ต้องเป็น IMPOLITE หรือ SEVERE_TOXIC
+          2. noul >= D1_AUTO_PUNISH_NOUL_MIN
+          3. confidence >= D1_AUTO_PUNISH_CONFIDENCE_MIN
+             หรือ toxic_prob >= D1_AUTO_PUNISH_TOXIC_PROB_MIN
+        """
+        if choice not in ("IMPOLITE", "SEVERE_TOXIC"):
+            return False
+        if noul < self.auto_punish_noul_min:
+            return False
+        return (
+            confidence >= self.auto_punish_confidence_min
+            or toxic_prob >= self.auto_punish_toxic_prob_min
         )
 
 

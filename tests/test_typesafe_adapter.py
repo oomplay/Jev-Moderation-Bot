@@ -746,7 +746,16 @@ async def test_all_providers_on_cooldown_zero_http_calls():
 
 @pytest.mark.asyncio
 async def test_max_attempts_limit_respected():
-    """1 ข้อความไม่ยิงเกิน CUSTOM_API_MAX_ATTEMPTS (default=2) ครั้ง"""
+    """ทุกค่ายที่ยังไม่ติด Cooldown ต้องถูกลองครบในคำขอเดียวกัน
+
+    Phase 8 hardening: ก่อนหน้านี้ลูป failover หยุดที่ CUSTOM_API_MAX_ATTEMPTS
+    (default=2) ทำให้ค่ายที่ 3 (openrouter.ai) ไม่เคยถูกเรียกเมื่อค่ายที่ 1
+    และ 2 ล้ม (503/502) แล้วโยน TypeSafeInternalServerError ทันที
+
+    ตอนนี้: ทุกค่ายที่ไม่อยู่ใน cooldown จะถูกลองครบในคำขอเดียวกัน
+    เพื่อให้เกิด failover จริง ส่วนการคุมค่าใช้จ่ายทำงานผ่าน cooldown
+    (ค่ายที่ล้มจะถูกพัก 60 วินาที และข้ามในคำขอถัดไป)
+    """
     from typesafe import ProviderConfig
 
     p1 = ProviderConfig(name="p1", base_url="https://p1.example.com/v1", api_key="k1", model="m1", timeout=5.0)
@@ -773,10 +782,17 @@ async def test_max_attempts_limit_respected():
         with pytest.raises(TypeSafeError):
             await client.evaluate("Hello", questions)
 
-    # Should have tried at most max_attempts (2) providers, not all 3
-    assert len(call_urls) <= config.CUSTOM_API_MAX_ATTEMPTS, (
-        f"Expected at most {config.CUSTOM_API_MAX_ATTEMPTS} attempts, got {len(call_urls)}"
+    # ทุกค่ายที่ล้มต้องถูกลองครบ (failover ต้องไปถึงค่ายสุดท้าย)
+    assert len(call_urls) == 3, (
+        f"Expected all 3 providers to be tried in one request, got {len(call_urls)}"
     )
+    assert len(set(call_urls)) == 3, "each provider must be tried at most once per request"
+
+    # ค่ายที่ล้มทั้งหมดต้องถูกพัก cooldown เพื่อไม่ให้ยิงซ้ำในคำขอถัดไป
+    for p in (p1, p2, p3):
+        assert not client._is_provider_cooled_down(p), (
+            f"Provider {p.name} should be on cooldown after failing"
+        )
 
 
 @pytest.mark.asyncio

@@ -19,12 +19,86 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Union
+from urllib.parse import urlparse
 
 import httpx
 
 import config
 
 logger = logging.getLogger("typesafe")
+
+
+# ---------------------------------------------------------------------------
+# Upstream error sanitisation
+# ---------------------------------------------------------------------------
+# Cloudflare 502/503 pages are multi-hundred-line HTML documents that embed the
+# origin server's IP in ``#cf-footer-ip``. Keeping them would flood the log and
+# leak infrastructure details, so they are replaced by a short one-line summary.
+_HTML_SNIFF_RE = re.compile(r"<\s*(!doctype\s+html|html|head|body)\b", re.IGNORECASE)
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+
+_HTTP_REASON_PHRASES = {
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    408: "Request Timeout",
+    413: "Payload Too Large",
+    422: "Unprocessable Entity",
+    429: "Too Many Requests",
+    500: "Internal Server Error",
+    502: "Bad Gateway",
+    503: "Service Unavailable",
+    504: "Gateway Timeout",
+}
+
+
+def _http_reason(status: int) -> str:
+    """Human-readable reason phrase for an HTTP status code."""
+    return _HTTP_REASON_PHRASES.get(status, "Error")
+
+
+def looks_like_html(text: str) -> bool:
+    """True เมื่อข้อความหน้าตาเป็นเอกสาร HTML (เช่นหน้า Cloudflare 502/503)"""
+    if not text:
+        return False
+    return bool(_HTML_SNIFF_RE.search(text[:2048]))
+
+
+def sanitize_upstream_text(text: str, status: int, url: str = "") -> str:
+    """ย่อข้อความ error จาก upstream ให้เหลือบรรทัดเดียวสะอาด (ไม่เกิน 200 ตัวอักษร)
+
+    - หน้า HTML (Cloudflare 502/503) → ``"HTTP 502 Bad Gateway (HTML error page from host)"``
+      เพื่อไม่ให้ HTML ทั้งหน้า (และ IP ใน ``#cf-footer-ip``) หลุดลง Log/Exception
+    - ข้อความทั่วไป → ยุบ whitespace เหลือบรรทัดเดียว และตัดความยาว
+    """
+    if not text:
+        return f"HTTP {status}"
+
+    if looks_like_html(text):
+        host = ""
+        try:
+            host = urlparse(url).hostname or ""
+        except Exception:
+            host = ""
+        where = f" from {host}" if host else ""
+        return f"HTTP {status} {_http_reason(status)} (HTML error page{where})"[:200]
+
+    collapsed = " ".join(text.split())
+    return collapsed[:200]
+
+
+def sanitize_exception_message(exc: BaseException) -> str:
+    """ข้อความ error ขนาดเล็ก ไม่มี HTML ไม่มี IP สำหรับบันทึก Log / ส่ง Discord"""
+    message = str(exc)
+    if looks_like_html(message):
+        status = getattr(exc, "status", 0) or 0
+        endpoint = getattr(exc, "endpoint", "") or ""
+        return sanitize_upstream_text(message, int(status), endpoint)
+    collapsed = " ".join(message.split())
+    # Scrub any stray IPv4 that may have survived upstream sanitisation
+    collapsed = _IPV4_RE.sub("[ip]", collapsed)
+    return collapsed[:200]
 
 # ---------------------------------------------------------------------------
 # Global Circuit Breaker & Concurrency Guard (shared across all instances)
@@ -298,6 +372,55 @@ def build_response_from_d1(
     return None
 
 
+def build_emergency_fallback_response(
+    d1_result: Optional["D1GateResult"],
+) -> Optional[TypeSafeEvaluationResponse]:
+    """สร้าง response สำรองจากผลของ d1 เมื่อ AI ตัวใหญ่ล่มครบทุกค่าย
+
+    ใช้เป็น Emergency Fallback: ถ้า ``d1`` ตอบ ``defer`` แต่การเรียก
+    AI ตัวใหญ่ล้มเหลวทุกค่าย (TypeSafeError) เราจะไม่ปล่อยข้อความคำด่า
+    หลุดรอดฟรี ๆ แต่จะใช้ผลของ d1 ที่เก็บไว้ตัดสินสำรองทันที
+
+    เงื่อนไข: d1 ต้องให้ choice เป็น IMPOLITE/SEVERE_TOXIC และ noul สูงพอ
+    ตาม ``D1_EMERGENCY_FALLBACK_NOUL_MIN`` (ค่าเริ่มต้น 0.75) — ลงโทษระดับ
+    Tier 2 แทนการปล่อยผ่าน
+
+    Returns:
+        TypeSafeEvaluationResponse (ระดับ Tier 2) หรือ None ถ้าไม่เข้าเกณฑ์
+    """
+    if d1_result is None:
+        return None
+    if not d1_result.is_toxic:
+        return None
+    if d1_result.noul < config.D1_EMERGENCY_FALLBACK_NOUL_MIN:
+        return None
+
+    # ใช้ค่า noul ของ d1 เป็นความรุนแรง และตั้ง confidence ให้สูงพอที่จะ
+    # ผ่านเกณฑ์ Tier 2 (threat_prob >= tier2_threshold) แต่ไม่เกิน Tier 1
+    noul = float(d1_result.noul)
+    confidence = max(noul, 0.90)
+    return TypeSafeEvaluationResponse(
+        model=D1_SYNTHETIC_MODEL,
+        questions={
+            D1_QUESTION_ID_POLITENESS: QuestionResult(
+                D1_QUESTION_ID_POLITENESS,
+                "choice",
+                {
+                    "choice": d1_result.choice or "IMPOLITE",
+                    "confidence": confidence,
+                    "probabilities": {d1_result.choice or "IMPOLITE": confidence},
+                },
+            ),
+            D1_QUESTION_ID_ACTION: QuestionResult(
+                D1_QUESTION_ID_ACTION,
+                "noul",
+                {"noul": noul},
+            ),
+        },
+        usage={"input_tokens": 0, "output_tokens": 0},
+    )
+
+
 async def evaluate_with_d1_prefilter(
     state: Union[str, Dict[str, Any], List[Any]],
     questions: List[Union[Choice, Noul]],
@@ -338,12 +461,26 @@ async def evaluate_with_d1_prefilter(
     client = _get_current_client()
     if client is None:
         return None, d1_result
-    response = await client.evaluate(
-        state=state,
-        questions=questions,
-        model=model,
-        vision_images=vision_images,
-    )
+    try:
+        response = await client.evaluate(
+            state=state,
+            questions=questions,
+            model=model,
+            vision_images=vision_images,
+        )
+    except TypeSafeError:
+        # Emergency Fallback: AI ตัวใหญ่ล่มครบทุกค่าย — ใช้ผลของ d1
+        # ตัดสินสำรองแทนการปล่อยข้อความคำด่าหลุดรอดฟรี ๆ
+        emergency = build_emergency_fallback_response(d1_result)
+        if emergency is not None:
+            logger.warning(
+                "Big LLM failed on every provider — applying D1 emergency fallback "
+                "(choice=%s, noul=%.2f, tier2 punishment)",
+                d1_result.choice,
+                d1_result.noul,
+            )
+            return emergency, d1_result
+        raise
     return response, d1_result
 
 
@@ -548,18 +685,29 @@ class AsyncTypeSafe:
         attempts = 0
         tried_names: set = set()
 
-        async with _api_semaphore:
-            available = [
-                p for p in self.providers if self._is_provider_cooled_down(p)
-            ]
+        # The attempt ceiling must never be lower than the number of configured
+        # providers: a 503/502 on provider #1 and #2 must still allow provider #3
+        # (openrouter.ai) to be tried in the SAME request instead of raising
+        # TypeSafeInternalServerError early.  The cooldown mechanism (60s) is
+        # what bounds repeated cost, not this counter.
+        effective_max_attempts = max(self._max_attempts, len(self.providers))
 
-            for provider in available:
-                if attempts >= self._max_attempts:
-                    break
+        async with _api_semaphore:
+            # Iterate over ALL providers, not a snapshot: a provider that gets
+            # cooled down mid-loop must still be visited by the next request,
+            # and a provider that succeeds must not be retried.
+            provider_order = list(self.providers)
+
+            for provider in provider_order:
                 if provider.name in tried_names:
+                    continue
+                # Skip providers already on cooldown (checked fresh each time).
+                if not self._is_provider_cooled_down(provider):
                     continue
                 tried_names.add(provider.name)
                 attempts += 1
+                if attempts > effective_max_attempts:
+                    break
 
                 # Decide messages for this provider: if it's known not to support
                 # vision, skip image attachment entirely (text-only) — avoids
@@ -589,7 +737,15 @@ class AsyncTypeSafe:
 
                 try:
                     client = await self._get_client()
-                    resp = await client.post(url, headers=headers, json=payload)
+                    # Hard wall-clock deadline: OpenRouter can answer HTTP 200 and
+                    # then trickle whitespace keep-alive while it waits in the
+                    # queue / builds <think>. httpx's per-chunk read timeout never
+                    # fires in that case, so the socket hangs (observed: 84s).
+                    # asyncio.wait_for cuts it regardless of trickling data.
+                    resp = await asyncio.wait_for(
+                        client.post(url, headers=headers, json=payload),
+                        timeout=self._hard_deadline_for(provider),
+                    )
                     status_code = getattr(resp, "status_code", 200)
 
                     if isinstance(status_code, int) and status_code >= 400:
@@ -607,9 +763,12 @@ class AsyncTypeSafe:
                             )
                             messages_to_send = messages
                             try:
-                                resp2 = await client.post(url, headers=headers, json={
-                                    **payload, "messages": messages,
-                                })
+                                resp2 = await asyncio.wait_for(
+                                    client.post(url, headers=headers, json={
+                                        **payload, "messages": messages,
+                                    }),
+                                    timeout=self._hard_deadline_for(provider),
+                                )
                                 if getattr(resp2, "status_code", 400) < 400:
                                     resp = resp2
                                     status_code = getattr(resp2, "status_code", 200)
@@ -617,6 +776,13 @@ class AsyncTypeSafe:
                                     self._put_provider_on_cooldown(provider, retry_after)
                                     last_exception = exc
                                     continue
+                            except asyncio.TimeoutError:
+                                self._put_provider_on_cooldown(provider)
+                                last_exception = TypeSafeAPITimeoutError(
+                                    f"Provider '{provider.name}' exceeded hard deadline of "
+                                    f"{self._hard_deadline_for(provider):.1f}s"
+                                )
+                                continue
                             except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc2:
                                 self._put_provider_on_cooldown(provider)
                                 last_exception = exc2
@@ -637,8 +803,28 @@ class AsyncTypeSafe:
                     if hasattr(data, "__await__"):
                         data = await data
 
+                except asyncio.TimeoutError:
+                    # Hard deadline hit — cut the socket, cool this provider down
+                    # and switch to the next one immediately.
+                    deadline = self._hard_deadline_for(provider)
+                    logger.warning(
+                        "Provider '%s' exceeded hard wall-clock deadline of %.1fs — "
+                        "cutting socket and switching to next provider",
+                        provider.name,
+                        deadline,
+                    )
+                    self._put_provider_on_cooldown(provider)
+                    last_exception = TypeSafeAPITimeoutError(
+                        f"Provider '{provider.name}' exceeded hard deadline of {deadline:.1f}s"
+                    )
+                    continue
+
                 except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-                    logger.warning("Provider '%s' connection/timeout error: %s", provider.name, exc)
+                    logger.warning(
+                        "Provider '%s' connection/timeout error: %s",
+                        provider.name,
+                        sanitize_exception_message(exc),
+                    )
                     self._put_provider_on_cooldown(provider)
                     last_exception = exc
                     continue
@@ -704,6 +890,23 @@ class AsyncTypeSafe:
     # Helper methods
     # ------------------------------------------------------------------
 
+    def _hard_deadline_for(self, provider: ProviderConfig) -> float:
+        """Wall-clock deadline (seconds) for one provider request.
+
+        Derived as ``max(provider_timeout + grace, CUSTOM_API_HARD_TIMEOUT)`` so
+        the deadline is never shorter than the provider's own read timeout and
+        never longer than the configured ceiling (default 22s).  This is what
+        stops OpenRouter's whitespace keep-alive from pinning a socket open for
+        84 seconds.
+        """
+        grace = config.CUSTOM_API_HARD_TIMEOUT_GRACE
+        try:
+            provider_timeout = float(provider.timeout)
+        except (TypeError, ValueError):
+            provider_timeout = config.CUSTOM_API_TIMEOUT
+        ceiling = config.CUSTOM_API_HARD_TIMEOUT
+        return max(provider_timeout + grace, ceiling)
+
     def _build_chat_completions_url_for(self, provider: ProviderConfig) -> str:
         """Build the chat/completions URL for a specific provider."""
         base = provider.base_url
@@ -724,7 +927,13 @@ class AsyncTypeSafe:
         return None
 
     def _build_http_error(self, resp: Any, url: str) -> TypeSafeAPIError:
-        """Map HTTP error response to structured TypeSafe exception."""
+        """Map HTTP error response to structured TypeSafe exception.
+
+        The upstream body is sanitised first: Cloudflare 502/503 responses are
+        large HTML documents that embed the origin IP (``#cf-footer-ip``).
+        They are collapsed into a single short line so the HTML never reaches
+        a log file, an exception message, or a Discord outage alert.
+        """
         status = int(getattr(resp, "status_code", 500))
         headers = getattr(resp, "headers", {})
         body = None
@@ -742,7 +951,12 @@ class AsyncTypeSafe:
             logger.warning("Error parsing error response body: %s", exc)
 
         if not message:
-            message = getattr(resp, "text", "") or f"HTTP status {status}"
+            # resp.text may be a full HTML error page — sanitise it.
+            message = sanitize_upstream_text(
+                getattr(resp, "text", "") or "", status, url
+            )
+        else:
+            message = sanitize_upstream_text(message, status, url)
 
         if status == 401:
             return TypeSafeAuthenticationError(status, body, headers, message=message, endpoint=url)

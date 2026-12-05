@@ -31,10 +31,21 @@ CUSTOM_API_3_BASE_URL: str = os.environ.get("CUSTOM_API_3_BASE_URL", "")
 CUSTOM_API_3_KEY: str = os.environ.get("CUSTOM_API_3_KEY", "")
 CUSTOM_API_3_MODEL: str = os.environ.get("CUSTOM_API_3_MODEL", "")
 
-# Global timeout for all provider requests (seconds) — Read timeout for AI responses
+# Global timeout for all provider requests in seconds (default: 15.0 — read timeout)
 CUSTOM_API_TIMEOUT: float = float(os.environ.get("CUSTOM_API_TIMEOUT", "15.0"))
-# Connect timeout (seconds) — fail fast if server not reachable (no charge)
+# Connect timeout in seconds — fail fast if AI server not reachable (no API charge)
 CUSTOM_API_CONNECT_TIMEOUT: float = float(os.environ.get("CUSTOM_API_CONNECT_TIMEOUT", "3.0"))
+# Hard wall-clock deadline per provider request (seconds).
+# OpenRouter often replies HTTP 200 and then trickles whitespace keep-alive
+# while it waits in the queue / builds <think>. httpx's per-chunk read timeout
+# never fires in that case, so the socket can hang far beyond
+# CUSTOM_API_TIMEOUT (observed: 84s). This deadline cuts the socket no matter
+# how much data is still trickling in.
+CUSTOM_API_HARD_TIMEOUT: float = float(os.environ.get("CUSTOM_API_HARD_TIMEOUT", "22.0"))
+# Grace added on top of the per-provider timeout when deriving the hard deadline
+CUSTOM_API_HARD_TIMEOUT_GRACE: float = float(
+    os.environ.get("CUSTOM_API_HARD_TIMEOUT_GRACE", "5.0")
+)
 # Max number of providers to try per single message (prevent API cost explosion)
 CUSTOM_API_MAX_ATTEMPTS: int = int(os.environ.get("CUSTOM_API_MAX_ATTEMPTS", "2"))
 
@@ -176,12 +187,26 @@ D1_API_KEY: str = os.environ.get("D1_API_KEY", "")
 D1_API_TIMEOUT: float = float(os.environ.get("D1_API_TIMEOUT", "4.0"))
 
 # --- โซนปลอดภัยชัดเจน (POLITE) → ปล่อยผ่านทันที ไม่เรียก AI ตัวใหญ่ ---
-D1_SAFE_NOUL_MAX: float = float(os.environ.get("D1_SAFE_NOUL_MAX", "0.20"))
-D1_SAFE_CONFIDENCE_MIN: float = float(os.environ.get("D1_SAFE_CONFIDENCE_MIN", "0.70"))
+# จูนจากผลข้อมูลจริง: ประโยคสุภาพภาษาไทยทั่วไปได้ choice=POLITE,
+# noul=0.38, confidence=0.83 → ต้องผ่านเป็น SAFE จริง
+D1_SAFE_NOUL_MAX: float = float(os.environ.get("D1_SAFE_NOUL_MAX", "0.42"))
+D1_SAFE_CONFIDENCE_MIN: float = float(os.environ.get("D1_SAFE_CONFIDENCE_MIN", "0.75"))
 
 # --- โซนผิดกฎชัดเจน → ลงโทษ + ลบข้อความทันที ไม่เรียก AI ตัวใหญ่ ---
-D1_AUTO_PUNISH_NOUL_MIN: float = float(os.environ.get("D1_AUTO_PUNISH_NOUL_MIN", "0.92"))
-D1_AUTO_PUNISH_CONFIDENCE_MIN: float = float(os.environ.get("D1_AUTO_PUNISH_CONFIDENCE_MIN", "0.85"))
+# โมเดลแบ่งความน่าจะระหว่าง IMPOLITE กับ SEVERE_TOXIC อย่างละครึ่ง ทำให้
+# confidence เดี่ยวเหลือ ~0.48-0.57 แม้ผลรวมความผิดจะสูงมาก → ต้องใช้
+# toxic_prob = P(IMPOLITE) + P(SEVERE_TOXIC) เป็นเกณฑ์สำรอง
+D1_AUTO_PUNISH_NOUL_MIN: float = float(os.environ.get("D1_AUTO_PUNISH_NOUL_MIN", "0.90"))
+D1_AUTO_PUNISH_CONFIDENCE_MIN: float = float(os.environ.get("D1_AUTO_PUNISH_CONFIDENCE_MIN", "0.80"))
+D1_AUTO_PUNISH_TOXIC_PROB_MIN: float = float(
+    os.environ.get("D1_AUTO_PUNISH_TOXIC_PROB_MIN", "0.88")
+)
+
+# --- Emergency Fallback: เมื่อ AI ตัวใหญ่ล่มครบทุกค่าย ใช้ผลของ d1 ตัดสินแทน ---
+# (แทนที่จะปล่อยข้อความหยาบหลุดรอดฟรี ๆ)
+D1_EMERGENCY_FALLBACK_NOUL_MIN: float = float(
+    os.environ.get("D1_EMERGENCY_FALLBACK_NOUL_MIN", "0.75")
+)
 
 # Circuit breaker: เมื่อ Space หลับ/timeout/5xx ให้พักการยิงก่อน แล้วส่งต่อ AI ตัวใหญ่ทันที
 D1_CIRCUIT_BREAKER_SECONDS: float = float(os.environ.get("D1_CIRCUIT_BREAKER_SECONDS", "60.0"))

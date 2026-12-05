@@ -652,14 +652,64 @@ D1_API_ENDPOINT=/v1/decide      # Verified path from the Space's own OpenAPI sch
 D1_API_KEY=                     # Bearer token (optional — the Space is public)
 D1_API_TIMEOUT=4.0              # Request timeout (seconds)
 
-D1_SAFE_NOUL_MAX=0.20           # Safe zone: noul must be <= this
-D1_SAFE_CONFIDENCE_MIN=0.70     # Safe zone: confidence must be >= this
-D1_AUTO_PUNISH_NOUL_MIN=0.92    # Violation zone: noul must be >= this
-D1_AUTO_PUNISH_CONFIDENCE_MIN=0.85  # Violation zone: confidence must be >= this
+D1_SAFE_NOUL_MAX=0.42           # Safe zone: noul must be <= this
+D1_SAFE_CONFIDENCE_MIN=0.75     # Safe zone: confidence must be >= this
+D1_AUTO_PUNISH_NOUL_MIN=0.90    # Violation zone: noul must be >= this
+D1_AUTO_PUNISH_CONFIDENCE_MIN=0.80  # Violation zone: confidence must be >= this
+D1_AUTO_PUNISH_TOXIC_PROB_MIN=0.88   # ...or toxic_prob must be >= this
+D1_EMERGENCY_FALLBACK_NOUL_MIN=0.75  # Emergency fallback noul threshold
 
 D1_CIRCUIT_BREAKER_SECONDS=60.0 # Pause D1 calls after repeated failures
 D1_CIRCUIT_BREAKER_THRESHOLD=2  # Consecutive failures before the breaker opens
 ```
+
+> **Why `toxic_prob`?** The model splits its probability mass between `IMPOLITE`
+> and `SEVERE_TOXIC` roughly 50/50 for genuinely rude text, so `confidence` alone
+> lands around **0.48–0.63** even though the *combined* violation probability is
+> **> 0.99**. Using `confidence` alone let real violations fall through to DEFER
+> (an expensive Big LLM call). The violation zone therefore accepts
+> `confidence >= 0.80` **or** `toxic_prob = P(IMPOLITE) + P(SEVERE_TOXIC) >= 0.88`.
+
+---
+
+## 🔁 Multi-Provider Failover & Hard Timeout
+
+The Big LLM (`ai-gateway.kiwicraft.in`) is reached through up to **three**
+providers: `primary` → `provider_2` → `provider_3` (openrouter.ai).
+
+**Failover is exhaustive within a single request.** If provider 1 returns
+`503` and provider 2 returns a Cloudflare `502` HTML page, provider 3 is still
+tried before the error is raised — the attempt ceiling is never lower than the
+number of configured providers. Providers that fail are placed on a **60-second
+cooldown**, so the *next* message skips them instead of hammering them again.
+
+**Hard wall-clock deadline** (`CUSTOM_API_HARD_TIMEOUT`, default 22s):
+OpenRouter often replies `HTTP 200` and then trickles whitespace keep-alive
+while it waits in the queue or builds `<think>`. httpx's per-chunk read timeout
+never fires in that case, so the socket could hang for **84 seconds**. Every
+provider request is therefore wrapped in `asyncio.wait_for(...)`; on expiry the
+socket is cut, the provider is cooled down, and the next provider is used
+immediately.
+
+```env
+CUSTOM_API_HARD_TIMEOUT=22.0       # Hard wall-clock deadline per provider (seconds)
+CUSTOM_API_HARD_TIMEOUT_GRACE=5.0  # Grace added on top of the provider's own timeout
+```
+
+**Clean error messages.** Cloudflare error pages are large HTML documents that
+embed the origin server IP in `#cf-footer-ip`. They are collapsed into a
+single short line before reaching a log, an exception, or a Discord alert:
+
+```
+HTTP 502 Bad Gateway (HTML error page from ai-gateway.kiwicraft.in)
+```
+
+No HTML tags, no IPs, never more than 200 characters.
+
+**Emergency fallback.** If the Big LLM fails on *every* provider, the bot does
+not silently let abusive messages through. It reuses the `d1-Omni-2B` verdict:
+when D1 reported `IMPOLITE`/`SEVERE_TOXIC` with `noul >= 0.75`, the message is
+punished at **Tier 2** instead of passing unmoderated.
 
 ---
 

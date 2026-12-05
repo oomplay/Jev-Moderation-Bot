@@ -55,8 +55,11 @@ from typesafe import (
     AsyncTypeSafe,
     Choice,
     Noul,
+    TypeSafeError,
     TypeSafeEvaluationResponse,
+    build_emergency_fallback_response,
     build_response_from_d1,
+    sanitize_exception_message,
 )
 from d1_gatekeeper import D1Verdict, get_gatekeeper
 from container import create_container, create_container_view
@@ -906,7 +909,7 @@ class MessageModerator:
                     perms = mod_channel.permissions_for(bot_member)
                     if perms.view_channel and perms.send_messages:
                         error_type = type(exc).__name__
-                        error_detail = str(exc)[:200]
+                        error_detail = sanitize_exception_message(exc)
                         outage_body = (
                             "## ⚠️ TypeSafe AI Moderation Service Outage\n"
                             f"Automated moderation has failed for **{failures} consecutive messages**.\n\n"
@@ -1122,11 +1125,28 @@ class MessageModerator:
                 ocr_texts = [t for t, _, _ in ocr_results] if ocr_results else []
                 return synthetic, state_summary, ocr_texts, max_nsfw_score, max_nsfl_score
 
-        response = await self.client.evaluate(
-            state=state_summary,
-            questions=questions,
-            model=target_model,
-        )
+        try:
+            response = await self.client.evaluate(
+                state=state_summary,
+                questions=questions,
+                model=target_model,
+            )
+        except TypeSafeError as exc:
+            # Emergency Fallback: AI ตัวใหญ่ล่มครบทุกค่าย — ใช้ผลของ d1
+            # ที่เก็บไว้ตัดสินสำรอง (Tier 2) แทนการปล่อยข้อความคำด่าหลุดรอดฟรี
+            emergency = build_emergency_fallback_response(d1_result)
+            if emergency is None:
+                raise
+            logger.error(
+                "Big LLM failed on every provider (%s: %s) — applying D1 emergency "
+                "fallback (choice=%s, noul=%.2f, tier2 punishment)",
+                type(exc).__name__,
+                sanitize_exception_message(exc),
+                d1_result.choice,
+                d1_result.noul,
+            )
+            response = emergency
+
         # ocr_texts = list of OCR text strings (from tuples)
         ocr_texts = [t for t, _, _ in ocr_results] if ocr_results else []
         return response, state_summary, ocr_texts, max_nsfw_score, max_nsfl_score
@@ -1863,6 +1883,18 @@ class MessageModerator:
                 max_nsfw_score = max(max_nsfw_score, _nsfw_api or 0.0)
                 max_nsfl_score = max(max_nsfl_score, _nsfl_api or 0.0)
                 ocr_texts = ocr_texts_from_api or []
+            except TypeSafeError as exc:
+                # TypeSafeError มักมาจาก upstream (503/502 ฯลฯ) — บันทึกเป็น
+                # บรรทัดเดียวที่สะอาด ไม่พ่น Traceback ยาว (หน้า HTML ของ
+                # Cloudflare ยาวหลายร้อยบรรทัดและมี IP เซิร์ฟเวอร์ติดอยู่)
+                logger.error(
+                    "TypeSafe AI evaluation failed for message %s: %s: %s",
+                    message.id,
+                    type(exc).__name__,
+                    sanitize_exception_message(exc),
+                )
+                await self._handle_evaluation_failure(guild, settings, exc)
+                return False
             except Exception as exc:
                 logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
                 await self._handle_evaluation_failure(guild, settings, exc)
