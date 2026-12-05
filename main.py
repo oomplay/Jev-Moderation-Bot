@@ -570,6 +570,7 @@ moderator = MessageModerator(
     client=typesafe_client,
     db=db_instance,
     enable_image_moderation=config.ENABLE_IMAGE_MODERATION,
+    video_moderation_enabled=config.VIDEO_MODERATION_ENABLED,
     max_images_per_message=config.MAX_IMAGES_PER_MESSAGE,
     max_image_file_size=config.MAX_IMAGE_FILE_SIZE,
     image_max_dimension=config.IMAGE_MAX_DIMENSION,

@@ -50,7 +50,6 @@ cv2.setNumThreads(1)
 
 from config import (
     ENABLE_NSFW_DETECTION,
-    ENABLE_IMAGE_MODERATION,
     MAX_VIDEO_SIZE_MB,
     MEDIA_TEMP_DIR,
     NSFW_GRAY_ZONE_LOW,
@@ -983,36 +982,11 @@ async def download_image_bytes(
         return None
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                follow_redirects=False,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Referer": _get_smart_referer(url),
-                    "Accept": "image/*",
-                },
-            )
-            # Manual redirect handling with DNS Public IP check (max 3 hops)
-            redirect_count = 0
-            while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < 3:
-                location = resp.headers.get("Location")
-                if not location:
-                    logger.warning("Redirect response missing Location header: %s", url)
-                    return None
-                redirect_count += 1
-                # Validate redirect target URL
-                if not await _validate_url_no_ssrf(location):
-                    logger.warning("Blocked redirect to private/reserved IP (Anti-SSRF): %s", location)
-                    return None
-                resp = await client.get(
-                    location,
-                    follow_redirects=False,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Referer": _get_smart_referer(location),
-                        "Accept": "image/*",
-                    },
-                )
+            # follow_redirects=False + ตรวจ DNS Public IP ทุก hop สูงสุด 3 ครั้ง
+            resp = await _get_with_safe_redirects(client, url, "image/*")
+            if resp is None:
+                logger.warning("Image download blocked or too many redirects: %s", url)
+                return None
             if resp.status_code != 200:
                 logger.warning("Failed to download image %s: HTTP %d", url, resp.status_code)
                 return None
@@ -1055,36 +1029,11 @@ async def download_video_to_disk(
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                follow_redirects=False,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Referer": _get_smart_referer(url),
-                    "Accept": "video/*",
-                },
-            )
-            # Manual redirect handling with DNS Public IP check (max 3 hops)
-            redirect_count = 0
-            while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < 3:
-                location = resp.headers.get("Location")
-                if not location:
-                    logger.warning("Redirect response missing Location header: %s", url)
-                    return None
-                redirect_count += 1
-                # Validate redirect target URL
-                if not await _validate_url_no_ssrf(location):
-                    logger.warning("Blocked redirect to private/reserved IP (Anti-SSRF): %s", location)
-                    return None
-                resp = await client.get(
-                    location,
-                    follow_redirects=False,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Referer": _get_smart_referer(location),
-                        "Accept": "video/*",
-                    },
-                )
+            # follow_redirects=False + ตรวจ DNS Public IP ทุก hop สูงสุด 3 ครั้ง
+            resp = await _get_with_safe_redirects(client, url, "video/*")
+            if resp is None:
+                logger.warning("Video download blocked or too many redirects: %s", url)
+                return None
             if resp.status_code != 200:
                 logger.warning("Failed to download video %s: HTTP %d", url, resp.status_code)
                 return None
@@ -1799,6 +1748,88 @@ async def _validate_url_no_ssrf(url: str, max_redirects: int = 3) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Safe redirect follower — follow_redirects=False + manual, SSRF-checked hops
+# ---------------------------------------------------------------------------
+_REDIRECT_STATUS_CODES = frozenset({301, 302, 303, 307, 308})
+_MAX_REDIRECTS = 3
+_DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+
+
+def _is_redirect_status(status) -> bool:
+    """True เฉพาะ status code จริงที่เป็น int ในช่วง 3xx.
+
+    Mock-safe: MagicMock/str/None จะไม่ถูกมองเป็น redirect (เพราะ MagicMock.__eq__
+    คืนค่า truthy ซึ่งจะทำให้ `status in (301, ...)` เข้าเงื่อนไขผิด)
+    """
+    if isinstance(status, bool) or not isinstance(status, int):
+        return False
+    return status in _REDIRECT_STATUS_CODES
+
+
+async def _get_with_safe_redirects(
+    client,
+    url: str,
+    accept: str,
+    max_redirects: int = _MAX_REDIRECTS,
+):
+    """GET ด้วย follow_redirects=False แล้วจัดการ redirect เองอย่างปลอดภัย.
+
+    - ทุก hop ถูกตรวจ DNS Public IP ซ้ำ (Anti-SSRF) ก่อนตามไป
+    - จำกัดจำนวน hop สูงสุด 3 ครั้ง
+    - Location ที่เป็น relative ถูก resolve ด้วย urljoin
+    - Mock-safe: status_code ที่ไม่ใช่ int จริง หรือ headers ที่ไม่มี .get()
+      จะไม่ทำให้เกิด TypeError — ถือว่าไม่ใช่ redirect
+
+    คืนค่า response object หรือ None ถ้า redirect ไม่ปลอดภัย/เกินจำนวนครั้ง
+    """
+    current_url = url
+    for hop in range(max_redirects + 1):
+        headers = {
+            "User-Agent": _DEFAULT_USER_AGENT,
+            "Referer": _get_smart_referer(current_url),
+            "Accept": accept,
+        }
+        resp = await client.get(current_url, follow_redirects=False, headers=headers)
+
+        if not _is_redirect_status(getattr(resp, "status_code", None)):
+            return resp
+
+        if hop >= max_redirects:
+            logger.warning(
+                "Too many redirects (max %d) for URL: %s", max_redirects, url
+            )
+            return None
+
+        # ดึง Location อย่างปลอดภัย (headers อาจไม่มี .get() ใน mock)
+        location = None
+        resp_headers = getattr(resp, "headers", None)
+        if resp_headers is not None:
+            getter = getattr(resp_headers, "get", None)
+            if callable(getter):
+                try:
+                    location = getter("Location")
+                except Exception:
+                    location = None
+        if not isinstance(location, str) or not location.strip():
+            logger.warning("Redirect response missing Location header: %s", current_url)
+            return None
+
+        # Resolve relative Location เป็น absolute ก่อนตรวจ SSRF
+        next_url = urljoin(current_url, location.strip())
+        if not await _validate_url_no_ssrf(next_url):
+            logger.warning(
+                "Blocked redirect to private/reserved IP (Anti-SSRF): %s", next_url
+            )
+            return None
+        current_url = next_url
+
+    return None
+
+
 def _get_smart_referer(url: str) -> str:
     """Smart Anti-Hotlink: ตั้งค่า Referer อัตโนมัติตามโดเมน."""
     parsed = urlparse(url)
@@ -1830,35 +1861,13 @@ async def _fetch_og_image_url(
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                follow_redirects=False,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Referer": _get_smart_referer(url),
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                },
+            # follow_redirects=False + ตรวจ DNS Public IP ทุก hop สูงสุด 3 ครั้ง
+            resp = await _get_with_safe_redirects(
+                client, url, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
             )
-            # Manual redirect handling with DNS Public IP check (max 3 hops)
-            redirect_count = 0
-            while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < 3:
-                location = resp.headers.get("Location")
-                if not location:
-                    logger.warning("Redirect response missing Location header: %s", url)
-                    return None
-                redirect_count += 1
-                if not await _validate_url_no_ssrf(location):
-                    logger.warning("Blocked redirect to private/reserved IP (Anti-SSRF): %s", location)
-                    return None
-                resp = await client.get(
-                    location,
-                    follow_redirects=False,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Referer": _get_smart_referer(location),
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    },
-                )
+            if resp is None:
+                logger.warning("OG fetch blocked or too many redirects: %s", url)
+                return None
             if resp.status_code != 200:
                 logger.warning("Failed to fetch OG from %s: HTTP %d", url, resp.status_code)
                 return None
@@ -1902,35 +1911,11 @@ async def _download_image_with_ssrf_check(
 
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
-            resp = await client.get(
-                url,
-                follow_redirects=False,
-                headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                    "Referer": _get_smart_referer(url),
-                    "Accept": "image/*",
-                },
-            )
-            # Manual redirect handling with DNS Public IP check (max 3 hops)
-            redirect_count = 0
-            while resp.status_code in (301, 302, 303, 307, 308) and redirect_count < 3:
-                location = resp.headers.get("Location")
-                if not location:
-                    logger.warning("Redirect response missing Location header: %s", url)
-                    return None
-                redirect_count += 1
-                if not await _validate_url_no_ssrf(location):
-                    logger.warning("Blocked redirect to private/reserved IP (Anti-SSRF): %s", location)
-                    return None
-                resp = await client.get(
-                    location,
-                    follow_redirects=False,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                        "Referer": _get_smart_referer(location),
-                        "Accept": "image/*",
-                    },
-                )
+            # follow_redirects=False + ตรวจ DNS Public IP ทุก hop สูงสุด 3 ครั้ง
+            resp = await _get_with_safe_redirects(client, url, "image/*")
+            if resp is None:
+                logger.warning("Image download blocked or too many redirects: %s", url)
+                return None
             if resp.status_code != 200:
                 logger.warning("Failed to download image %s: HTTP %d", url, resp.status_code)
                 return None

@@ -26,7 +26,6 @@ from config import (
     APPEAL_ENABLED,
     ENABLE_PROFILER,
     ENABLE_NSFW_DETECTION,
-    ENABLE_IMAGE_MODERATION,
     MAX_VIDEO_SIZE_MB,
     MEDIA_TEMP_DIR,
     NSFW_THRESHOLD,
@@ -1693,23 +1692,25 @@ class MessageModerator:
                 # ร่วมกับข้อความในรอบเดียว ตรวจภาพอุจาดตาไร้ตัวอักษรได้โดยไม่เสีย API เบิ้ล
                 vision_images = await self._collect_vision_uris(message, existing_vision_uris=vision_images)
 
-                # Log Vision check before API call and evaluate only when vision images exist
+                # Log Vision check before API call (only when vision images are attached)
                 if vision_images:
                     logger.info(
                         "Sending Vision check to LLM (vision_images=%d, max_nsfw=%.4f, max_nsfl=%.4f)",
                         len(vision_images), max_nsfw_score, max_nsfl_score,
                     )
 
-                    response, state_summary, ocr_texts_from_api, _nsfw_api, _nsfl_api = await self.evaluate_message(
-                        message, settings,
-                        precomputed_ocr_results=ocr_results,
-                        sticker_names=sticker_names,
-                        video_ocr_text=video_ocr_text,
-                        vision_images=vision_images,
-                    )
-                    max_nsfw_score = max(max_nsfw_score, _nsfw_api or 0.0)
-                    max_nsfl_score = max(max_nsfl_score, _nsfl_api or 0.0)
-                    ocr_texts = ocr_texts_from_api or []
+                # ALWAYS evaluate via LLM — text-only messages must reach the API too.
+                # vision_images may be empty (plain text) but the moderation call is still required.
+                response, state_summary, ocr_texts_from_api, _nsfw_api, _nsfl_api = await self.evaluate_message(
+                    message, settings,
+                    precomputed_ocr_results=ocr_results,
+                    sticker_names=sticker_names,
+                    video_ocr_text=video_ocr_text,
+                    vision_images=vision_images,
+                )
+                max_nsfw_score = max(max_nsfw_score, _nsfw_api or 0.0)
+                max_nsfl_score = max(max_nsfl_score, _nsfl_api or 0.0)
+                ocr_texts = ocr_texts_from_api or []
             except Exception as exc:
                 logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
                 await self._handle_evaluation_failure(guild, settings, exc)

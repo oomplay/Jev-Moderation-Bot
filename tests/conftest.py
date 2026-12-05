@@ -1,0 +1,48 @@
+"""Pytest configuration for test discovery."""
+import sys
+from pathlib import Path
+
+import pytest
+
+# Add project root to sys.path so tests can import config, media_utils, moderator, etc.
+project_root = Path(__file__).parent.parent
+sys.path.insert(0, str(project_root))
+
+
+def _clear_module_state() -> None:
+    """Clear module-level mutable state so tests cannot leak into each other.
+
+    These are process-global caches in `moderator` and `media_utils` that would
+    otherwise persist across test cases and cause order-dependent failures
+    (e.g. a message ID already present in `_PUNISHED_MESSAGE_LRU` makes a
+    later test skip moderation entirely).
+    """
+    import media_utils
+    import moderator
+
+    # --- media_utils caches ---
+    media_utils._video_cache.clear()
+    media_utils._nsfw_cache.clear()
+    media_utils._ocr_cache.clear()
+
+    # --- moderator caches / dedup state ---
+    moderator._PUNISHED_MESSAGE_LRU.clear()
+    moderator._GUILD_INVITES_TTL_CACHE.clear()
+    moderator._FLOOD_ALREADY_CHECKED.clear()
+    moderator._FLOOD_USER_TIMESTAMPS.clear()
+    moderator._FLOOD_USER_CONTENT.clear()
+    moderator._FLOOD_BURST_LAST_OFFENSE.clear()
+    moderator._message_locks.clear()
+
+
+@pytest.fixture(autouse=True)
+def cleanup_all_caches():
+    """Clear module-level caches before and after every test.
+
+    Guarantees test isolation regardless of execution order or whether a test
+    fails part-way through (the post-yield cleanup still runs).
+    """
+    _clear_module_state()
+    yield
+    _clear_module_state()
+
