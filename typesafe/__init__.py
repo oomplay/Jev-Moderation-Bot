@@ -217,6 +217,151 @@ class TypeSafeEvaluationResponse:
         )
 
 
+# ---------------------------------------------------------------------------
+# Phase 8: System-1 Pre-Gatekeeper adapter (d1-Omni-2B)
+# ---------------------------------------------------------------------------
+# โมดูลนี้แปลงคำตอบจาก d1-Omni-2B ให้เข้ารูปแบบเดียวกับ TypeSafeEvaluationResponse
+# เพื่อให้ moderator.py ใช้ตรรกะ tier เดิมได้โดยไม่ต้องแตกโค้ด
+#
+# กฎเหล็ก: ห้ามส่ง Base64 / data:image/...;base64 ไปยัง d1-Omni-2B เด็ดขาด
+from d1_gatekeeper import (  # noqa: E402  (วางไว้ท้ายไฟล์เพื่อไม่ให้เกิด import cycle)
+    D1GateResult,
+    D1Verdict,
+    contains_base64,
+    get_gatekeeper,
+)
+
+# ค่าที่ใช้แทนคำตอบจาก AI ตัวใหญ่ เมื่อด่าน System-1 ตัดสินได้ชัดเจน
+D1_SYNTHETIC_MODEL = "d1-Omni-2B"
+D1_QUESTION_ID_POLITENESS = "politeness_classification"
+D1_QUESTION_ID_ACTION = "requires_immediate_action"
+
+
+def build_response_from_d1(
+    result: D1GateResult,
+) -> Optional[TypeSafeEvaluationResponse]:
+    """สร้าง TypeSafeEvaluationResponse จากผลตัดสินของด่าน System-1
+
+    ใช้เมื่อด่านตัดสินได้ชัดเจน (SAFE / PUNISH) — ผู้เรียกจะข้ามการยิง
+    AI ตัวใหญ่ไป แล้วใช้ response ที่สร้างขึ้นนี้แทน
+
+    Returns:
+        TypeSafeEvaluationResponse หรือ None ถ้าผลเป็น DEFER (ต้องให้ AI ตัวใหญ่ตัดสิน)
+    """
+    if result.verdict == D1Verdict.SAFE:
+        # โซนปลอดภัยชัดเจน → ผลลัพธ์เหมือน POLITE ที่ไม่เข้าเกณฑ์ลงโทษ
+        return TypeSafeEvaluationResponse(
+            model=D1_SYNTHETIC_MODEL,
+            questions={
+                D1_QUESTION_ID_POLITENESS: QuestionResult(
+                    D1_QUESTION_ID_POLITENESS,
+                    "choice",
+                    {
+                        "choice": "POLITE",
+                        "confidence": max(result.confidence, 0.99),
+                        "probabilities": {"POLITE": max(result.confidence, 0.99)},
+                    },
+                ),
+                D1_QUESTION_ID_ACTION: QuestionResult(
+                    D1_QUESTION_ID_ACTION,
+                    "noul",
+                    {"noul": min(result.noul, 0.0)},
+                ),
+            },
+            usage={"input_tokens": 0, "output_tokens": 0},
+        )
+
+    if result.verdict == D1Verdict.PUNISH:
+        # โซนผิดกฎชัดเจน → ผลลัพธ์เหมือน SEVERE_TOXIC ที่ต้องลงโทษทันที
+        confidence = max(result.confidence, 0.99)
+        return TypeSafeEvaluationResponse(
+            model=D1_SYNTHETIC_MODEL,
+            questions={
+                D1_QUESTION_ID_POLITENESS: QuestionResult(
+                    D1_QUESTION_ID_POLITENESS,
+                    "choice",
+                    {
+                        "choice": "SEVERE_TOXIC",
+                        "confidence": confidence,
+                        "probabilities": {"SEVERE_TOXIC": confidence},
+                    },
+                ),
+                D1_QUESTION_ID_ACTION: QuestionResult(
+                    D1_QUESTION_ID_ACTION,
+                    "noul",
+                    {"noul": max(result.noul, 0.99)},
+                ),
+            },
+            usage={"input_tokens": 0, "output_tokens": 0},
+        )
+
+    return None
+
+
+async def evaluate_with_d1_prefilter(
+    state: Union[str, Dict[str, Any], List[Any]],
+    questions: List[Union[Choice, Noul]],
+    model: Optional[str] = None,
+    vision_images: Optional[List[str]] = None,
+    d1_images: Optional[List[tuple]] = None,
+) -> tuple:
+    """ประเมินผ่านด่าน System-1 ก่อน แล้วค่อยส่งต่อให้ AI ตัวใหญ่เฉพาะเมื่อจำเป็น
+
+    Args:
+        state: ข้อความสำหรับประเมิน
+        questions: คำถามสำหรับ AI ตัวใหญ่
+        model: model override ของ AI ตัวใหญ่
+        vision_images: base64 data URI สำหรับ AI ตัวใหญ่ (ไม่เคยส่งไปที่ d1)
+        d1_images: (filename, bytes, mime) สำหรับส่งไป d1 แบบ multipart ไบนารี
+
+    Returns:
+        (response, d1_result) — response เป็น None เมื่อ d1 ตัดสิน SAFE
+        (ผู้เรียกจะข้ามการยิง AI ตัวใหญ่ในกรณีนั้น)
+    """
+    gatekeeper = await get_gatekeeper()
+    d1_result = await gatekeeper.check(
+        state=state if isinstance(state, str) else str(state),
+        images=d1_images,
+    )
+
+    if d1_result.verdict == D1Verdict.SAFE:
+        synthetic = build_response_from_d1(d1_result)
+        if synthetic is not None:
+            return synthetic, d1_result
+
+    if d1_result.verdict == D1Verdict.PUNISH:
+        synthetic = build_response_from_d1(d1_result)
+        if synthetic is not None:
+            return synthetic, d1_result
+
+    # DEFER — ส่งต่อให้ AI ตัวใหญ่ตัดสินตามปกติ
+    client = _get_current_client()
+    if client is None:
+        return None, d1_result
+    response = await client.evaluate(
+        state=state,
+        questions=questions,
+        model=model,
+        vision_images=vision_images,
+    )
+    return response, d1_result
+
+
+# client ปัจจุบันที่ถูกเรียกจาก evaluate_with_d1_prefilter
+# (moderator.py จะตั้งค่านี้ก่อนเรียก)
+_current_client: Optional["AsyncTypeSafe"] = None
+
+
+def set_d1_prefilter_client(client: Optional["AsyncTypeSafe"]) -> None:
+    """ผูก AsyncTypeSafe client ที่จะใช้เมื่อด่าน System-1 ตัดสินว่าต้องส่งต่อ"""
+    global _current_client
+    _current_client = client
+
+
+def _get_current_client() -> Optional["AsyncTypeSafe"]:
+    return _current_client
+
+
 class AsyncTypeSafe:
     """Asynchronous client for interacting with OpenAI-compatible Chat Completions API.
 

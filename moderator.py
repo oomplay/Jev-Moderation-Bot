@@ -51,7 +51,14 @@ from media_utils import (
     _image_bytes_to_thumbnail_data_uri,
 )
 from views import AppealSubmitButton
-from typesafe import AsyncTypeSafe, Choice, Noul, TypeSafeEvaluationResponse
+from typesafe import (
+    AsyncTypeSafe,
+    Choice,
+    Noul,
+    TypeSafeEvaluationResponse,
+    build_response_from_d1,
+)
+from d1_gatekeeper import D1Verdict, get_gatekeeper
 from container import create_container, create_container_view
 
 logger = logging.getLogger("moderator")
@@ -1068,6 +1075,53 @@ class MessageModerator:
         target_model = settings.model_override or getattr(self.client, "model", "gpt-4o-mini")
         if not target_model or target_model == "jev-latest":
             target_model = getattr(self.client, "model", "gpt-4o-mini")
+
+        # ------------------------------------------------------------------
+        # Phase 8: System-1 Pre-Gatekeeper (d1-Omni-2B) — วางคั่นหน้าก่อน AI ตัวใหญ่
+        # ------------------------------------------------------------------
+        # ด่านนี้ตัดสินได้ 3 โซน:
+        #   SAFE   → ปล่อยผ่านทันที (ข้ามการยิง AI ตัวใหญ่)
+        #   PUNISH → ลงโทษ + ลบข้อความทันที (ข้ามการยิง AI ตัวใหญ่)
+        #   DEFER  → โซนก้ำกึ่ง / timeout / error → ส่งต่อให้ AI ตัวใหญ่ตัดสิน
+        d1_result = None
+        if _config.D1_PREFILTER_ENABLED:
+            d1_images, d1_usable = await self._prepare_d1_images(
+                message, vision_images=vision_images
+            )
+            if d1_usable:
+                try:
+                    gatekeeper = await get_gatekeeper()
+                    d1_result = await gatekeeper.check(
+                        state=state_summary,
+                        images=d1_images or None,
+                    )
+                except Exception as exc:
+                    # ด่านคัดกรองล่ม → ส่งต่อให้ AI ตัวใหญ่ตัดสิน (fail-open)
+                    logger.warning("D1 prefilter failed, deferring to big LLM: %s", exc)
+                    d1_result = None
+            else:
+                # ส่งภาพเข้า d1 ไม่ได้ (Base64 ในหน่วยความจำ / hotlink-protected host)
+                # → ข้ามด่าน d1 ส่งต่อให้ AI ตัวใหญ่ตัดสินทันที
+                logger.info(
+                    "D1 prefilter skipped — forwarding message to big LLM directly"
+                )
+
+        if d1_result is not None and d1_result.should_skip_big_llm:
+            synthetic = build_response_from_d1(d1_result)
+            if synthetic is not None:
+                if d1_result.verdict == D1Verdict.SAFE:
+                    logger.info(
+                        "D1 Pre-Gatekeeper: clear SAFE zone — skipping Big LLM "
+                        "(no API call to ai-gateway.kiwicraft.in)"
+                    )
+                else:
+                    logger.warning(
+                        "D1 Pre-Gatekeeper: clear VIOLATION zone — skipping Big LLM "
+                        "(no API call to ai-gateway.kiwicraft.in)"
+                    )
+                ocr_texts = [t for t, _, _ in ocr_results] if ocr_results else []
+                return synthetic, state_summary, ocr_texts, max_nsfw_score, max_nsfl_score
+
         response = await self.client.evaluate(
             state=state_summary,
             questions=questions,
@@ -1124,6 +1178,104 @@ class MessageModerator:
             except Exception as exc:
                 logger.debug("Vision thumbnail collect failed for %s: %s", url, exc)
         return uris
+
+    async def _prepare_d1_images(
+        self,
+        message: discord.Message,
+        vision_images: Optional[List[str]] = None,
+    ) -> Tuple[List[Tuple[str, bytes, str]], bool]:
+        """เตรียมภาพไบนารีสำหรับส่งไปยังด่าน System-1 (d1-Omni-2B)
+
+        คืนค่า ``(images, usable)``:
+          - ``images``: รายการ (filename, bytes, mime) ที่พร้อมส่งแบบ multipart
+            (ไบนารีล้วน — ไม่มี Base64 บนสาย)
+          - ``usable``: False เมื่อ **ไม่สามารถ** ส่งภาพเข้า d1 ได้ ต้องข้ามด่าน
+            แล้วส่งต่อให้ AI ตัวใหญ่ตัดสินทันที
+
+        กรณีที่ข้ามด่าน d1 (usable=False):
+          1. มีภาพใน ``vision_images`` ที่มาจากเว็บต้องใช้ Referer พิเศษ
+             (เช่น ``pximg.net`` / pixiv) — ดาวน์โหลดมาไม่ได้โดยไม่มี Referer
+          2. เป็นภาพ Storyboard ของวิดีโอที่อยู่ในหน่วยความจำ (base64 data URI)
+             และปลายทางไม่รองรับการส่ง Base64
+          3. ปลายทางไม่รองรับ ``multipart/form-data`` สำหรับภาพ (ตรวจจาก schema)
+
+        กฎเหล็ก: ห้ามแปลงภาพเป็น Base64 เพื่อส่งไปที่ d1 เด็ดขาด
+        """
+        images: List[Tuple[str, bytes, str]] = []
+        uris = vision_images or []
+
+        # ภาพจากหน่วยความจำ (base64 data URI) — เช่น Storyboard ของวิดีโอ
+        # ห้ามส่งไปที่ d1 เพราะปลายทางไม่รองรับ Base64
+        for uri in uris:
+            if not isinstance(uri, str):
+                continue
+            lowered = uri.lower()
+            if ";base64," in lowered or lowered.startswith("data:"):
+                logger.info(
+                    "D1 prefilter skipped — message contains in-memory image "
+                    "(base64 data URI) which the d1-Omni-2B endpoint does not accept"
+                )
+                return [], False
+
+        # ภาพจากเว็บภายนอก — ต้องดาวน์โหลดมาเป็นไบนารี (ไม่ใช่ Base64)
+        # ข้ามด่าน d1 ถ้าเป็นโดเมนที่ต้องใช้ Referer พิเศษ (pixiv/pximg.net)
+        # เพราะดาวน์โหลดโดยไม่มี Referer จะได้ภาพผิด/โดนบล็อก
+        candidates: List[Tuple[str, str]] = []
+        for att in getattr(message, "attachments", []) or []:
+            filename = getattr(att, "filename", "") or "image.png"
+            url = getattr(att, "url", None)
+            if url:
+                candidates.append((url, filename))
+
+        for embed in getattr(message, "embeds", []) or []:
+            img = getattr(embed, "image", None)
+            url = None
+            if img:
+                url = getattr(img, "proxy_url", None) or getattr(img, "url", None)
+            if not url:
+                url = getattr(embed, "url", None)
+            if url and url.lower().rsplit(".", 1)[-1] in {"png", "jpg", "jpeg", "webp", "gif"}:
+                candidates.append((url, "embed.jpg"))
+
+        for url, filename in candidates:
+            try:
+                parsed_host = (urlparse(url).hostname or "").lower()
+            except Exception:
+                parsed_host = ""
+            if "pximg.net" in parsed_host or "pixiv.net" in parsed_host:
+                logger.info(
+                    "D1 prefilter skipped — image from hotlink-protected host %s "
+                    "(requires special Referer); forwarding to big LLM",
+                    parsed_host,
+                )
+                return [], False
+
+        # ดาวน์โหลดเป็นไบนารี (ไม่มี Base64) เพื่อส่งแบบ multipart
+        seen: set = set()
+        for url, filename in candidates:
+            if url in seen or len(images) >= 2:
+                break
+            seen.add(url)
+            try:
+                image_bytes = await download_image_bytes(
+                    url, timeout=5.0, max_size=self.max_image_file_size
+                )
+            except Exception as exc:
+                logger.debug("D1 image download failed for %s: %s", url, exc)
+                continue
+            if not image_bytes:
+                continue
+            ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else "png"
+            mime = {
+                "png": "image/png",
+                "jpg": "image/jpeg",
+                "jpeg": "image/jpeg",
+                "webp": "image/webp",
+                "gif": "image/gif",
+            }.get(ext, "image/png")
+            images.append((filename, image_bytes, mime))
+
+        return images, True
 
     async def _execute_url_block_action(
         self,

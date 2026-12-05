@@ -160,6 +160,37 @@ NICKNAME_FALLBACK: str = os.environ.get("NICKNAME_FALLBACK", "สมาชิก
 NICKNAME_CHECK_COOLDOWN: int = int(os.environ.get("NICKNAME_CHECK_COOLDOWN", "60"))
 
 # ---------------------------------------------------------------------------
+# Phase 8: System-1 Pre-Gatekeeper (d1-Omni-2B) — ด่านคัดกรองขั้นต้นก่อน AI ตัวใหญ่
+# ---------------------------------------------------------------------------
+# เปิด/ปิดด่านคัดกรอง System-1 (ด่านนี้วางคั่นหน้าก่อนส่งไปหา AI ตัวใหญ่)
+D1_PREFILTER_ENABLED: bool = os.environ.get("D1_PREFILTER_ENABLED", "true").lower() == "true"
+# Base URL ของ Space (โดยไม่มี slash ท้าย)
+D1_API_BASE_URL: str = os.environ.get(
+    "D1_API_BASE_URL", "https://oomplay-rest-api-d1-omni-2b.hf.space"
+).rstrip("/")
+# Path จริงที่ยืนยันจาก /v1/openapi.json ของ Space: POST /v1/decide
+D1_API_ENDPOINT: str = os.environ.get("D1_API_ENDPOINT", "/v1/decide")
+# Bearer token (Space เปิด public — เว้นว่างได้ แต่ใส่ได้ถ้าปิด auth ในอนาคต)
+D1_API_KEY: str = os.environ.get("D1_API_KEY", "")
+# Timeout ต่อ request (วินาที) — ด่านคัดกรองต้องเร็ว ไม่งั้นผู้ใช้รอนานเกินไป
+D1_API_TIMEOUT: float = float(os.environ.get("D1_API_TIMEOUT", "4.0"))
+
+# --- โซนปลอดภัยชัดเจน (POLITE) → ปล่อยผ่านทันที ไม่เรียก AI ตัวใหญ่ ---
+D1_SAFE_NOUL_MAX: float = float(os.environ.get("D1_SAFE_NOUL_MAX", "0.20"))
+D1_SAFE_CONFIDENCE_MIN: float = float(os.environ.get("D1_SAFE_CONFIDENCE_MIN", "0.70"))
+
+# --- โซนผิดกฎชัดเจน → ลงโทษ + ลบข้อความทันที ไม่เรียก AI ตัวใหญ่ ---
+D1_AUTO_PUNISH_NOUL_MIN: float = float(os.environ.get("D1_AUTO_PUNISH_NOUL_MIN", "0.92"))
+D1_AUTO_PUNISH_CONFIDENCE_MIN: float = float(os.environ.get("D1_AUTO_PUNISH_CONFIDENCE_MIN", "0.85"))
+
+# Circuit breaker: เมื่อ Space หลับ/timeout/5xx ให้พักการยิงก่อน แล้วส่งต่อ AI ตัวใหญ่ทันที
+D1_CIRCUIT_BREAKER_SECONDS: float = float(os.environ.get("D1_CIRCUIT_BREAKER_SECONDS", "60.0"))
+# จำนวนครั้งขัดข้องติดต่อกันก่อนจะเปิด circuit breaker
+D1_CIRCUIT_BREAKER_THRESHOLD: int = int(os.environ.get("D1_CIRCUIT_BREAKER_THRESHOLD", "2"))
+# ขนาดไฟล์ภาพสูงสุด (bytes) ที่ยอมให้ส่งแบบ multipart ไปยัง d1-Omni-2B
+D1_MAX_UPLOAD_BYTES: int = int(os.environ.get("D1_MAX_UPLOAD_BYTES", str(15 * 1024 * 1024)))
+
+# ---------------------------------------------------------------------------
 # Appeal System — ระบบยื่นอุทธรณ์โทษผ่าน DM
 # ---------------------------------------------------------------------------
 # เปิด/ปิดระบบยื่นอุทธรณ์ (default: true)

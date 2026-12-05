@@ -46,3 +46,23 @@ def cleanup_all_caches():
     yield
     _clear_module_state()
 
+
+@pytest.fixture(autouse=True)
+def disable_d1_prefilter_in_tests():
+    """Disable the Phase 8 System-1 Pre-Gatekeeper during the test suite.
+
+    The D1 gate calls a live Hugging Face Space (d1-Omni-2B). Without this,
+    every test that reaches the LLM path would make a real network request —
+    making the suite slow, flaky, and dependent on an external service.
+
+    Tests that exercise the D1 gate explicitly (tests/test_d1_gatekeeper.py)
+    construct their own D1Gatekeeper with a mock transport, so they are
+    unaffected by this default.
+    """
+    import config
+
+    original = config.D1_PREFILTER_ENABLED
+    config.D1_PREFILTER_ENABLED = False
+    yield
+    config.D1_PREFILTER_ENABLED = original
+

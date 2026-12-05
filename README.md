@@ -605,6 +605,64 @@ CUSTOM_API_VISION_TIMEOUT=20.0    # Vision API request timeout (seconds)
 
 ---
 
+### Phase 8: System-1 Pre-Gatekeeper (`d1-Omni-2B`)
+
+A lightweight **first-pass filter** sits *in front of* the big LLM
+(`ai-gateway.kiwicraft.in`). The `d1-Omni-2B` model runs on CPU via
+llama.cpp (GGUF Q8_0) and answers two questions quickly:
+
+| Zone | Condition | Action |
+| :--- | :--- | :--- |
+| **Clear safe** | `choice == POLITE` **and** `noul <= 0.20` **and** `confidence >= 0.70` | Pass through immediately — **skipping Big LLM** (zero cost) |
+| **Clear violation** | `noul >= 0.92` **and** `confidence >= 0.85` | Punish + delete immediately — **skipping Big LLM** |
+| **Ambiguous / error** | Everything else, or Space asleep / timeout / 5xx | Forward to the Big LLM unchanged (circuit breaker pauses requests for 60s) |
+
+**Verified endpoint schema** (read from the live Space, not guessed):
+
+| Aspect | Reality |
+| :--- | :--- |
+| Method + path | `POST {D1_API_BASE_URL}{D1_API_ENDPOINT}` → `POST /v1/decide` |
+| JSON body | `{"state": <str\|dict>, "questions": {name: {type, instructions, criteria?}}}` |
+| Question types | `noul`, `choice`, `score` (`read` / `box` / `boxes` are rejected) |
+| Response | `{"answers": {qid: {...}}, "usage": {...}, "latency_ms", "device", "quantization"}` |
+| Auth | None required (public Space, 30 req/min/IP, max 2 concurrent, 15 MB/request) |
+| Health check | `GET {D1_API_BASE_URL}/v1/health` |
+
+> ⚠️ **Iron rule — never send Base64 to `d1-Omni-2B`.**
+> The endpoint does **not** accept Base64. Its JSON `images[]` field expects
+> Base64 data URLs (the server calls `base64.b64decode`), and `state.image_url`
+> is **not** fetched at all (a fake URL and a real URL produce identical token
+> counts — the URL is only tokenized as plain text).
+>
+> The **only** safe way to send an image is `multipart/form-data` with a
+> `payload` JSON field plus a binary `image` file part — no Base64 ever
+> travels over the wire. The implementation enforces this with a
+> `contains_base64()` guard that aborts the request and defers to the Big LLM
+> if any Base64 marker is detected.
+>
+> Messages whose images cannot be sent safely (in-memory video **storyboards**,
+> or hotlink-protected hosts such as `pximg.net` that need a special `Referer`)
+> **skip this gate entirely** and go straight to the Big LLM.
+
+**Environment variables:**
+```env
+D1_PREFILTER_ENABLED=true       # Enable the System-1 pre-gatekeeper
+D1_API_BASE_URL=https://oomplay-rest-api-d1-omni-2b.hf.space
+D1_API_ENDPOINT=/v1/decide      # Verified path from the Space's own OpenAPI schema
+D1_API_KEY=                     # Bearer token (optional — the Space is public)
+D1_API_TIMEOUT=4.0              # Request timeout (seconds)
+
+D1_SAFE_NOUL_MAX=0.20           # Safe zone: noul must be <= this
+D1_SAFE_CONFIDENCE_MIN=0.70     # Safe zone: confidence must be >= this
+D1_AUTO_PUNISH_NOUL_MIN=0.92    # Violation zone: noul must be >= this
+D1_AUTO_PUNISH_CONFIDENCE_MIN=0.85  # Violation zone: confidence must be >= this
+
+D1_CIRCUIT_BREAKER_SECONDS=60.0 # Pause D1 calls after repeated failures
+D1_CIRCUIT_BREAKER_THRESHOLD=2  # Consecutive failures before the breaker opens
+```
+
+---
+
 ## 🛡️ Fail-Open Architecture & Outage Monitoring
 
 To protect communities from accidental mass deletions during upstream API outages, the moderation engine **fails open**:
