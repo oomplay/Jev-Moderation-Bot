@@ -36,7 +36,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple
 from urllib.parse import urlparse
 import discord
 import httpx
@@ -50,6 +50,7 @@ cv2.setNumThreads(1)
 
 from config import (
     ENABLE_NSFW_DETECTION,
+    MAX_IMAGE_PIXELS,
     MAX_VIDEO_SIZE_MB,
     MEDIA_TEMP_DIR,
     NSFW_GRAY_ZONE_LOW,
@@ -208,13 +209,240 @@ def _png_bytes_to_nsfw_probs(png_bytes: bytes, session) -> "np.ndarray":
     NOTE: OwenElliott/image-safety-classifier-s ONNX graph มี normalization ในตัว:
     ป้อน raw 0-255 uint8 (ไม่ /255 ไม่ mean/std) มิฉะนั้นได้คะแนน ~0.75 ผิดทั้งภาพ.
     """
-    img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+    img = _load_image_from_bytes(png_bytes)
+    if img is None:
+        raise ValueError("cannot decode image bytes")
     img = img.resize((224, 224), Image.Resampling.BICUBIC)
     arr = np.array(img, dtype=np.float32)  # raw 0-255
     arr = arr.transpose(2, 0, 1)[None, ...]  # NCHW [1, 3, 224, 224]
     input_name = session.get_inputs()[0].name
     outputs = session.run(None, {input_name: arr})
     return outputs[0]
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: Pixel-Bomb Guard + Discord-Gray Alpha Composite
+# ---------------------------------------------------------------------------
+# Discord dark theme ใช้พื้นหลัง #313338 = RGB(49, 51, 56)
+# เมื่อแปลงภาพที่มีพื้นหลังโปร่งใส (RGBA/LA/P) เป็น RGB ด้วย .convert("RGB")
+# ตรง ๆ พิกเซลโปร่งใสจะกลายเป็นสีดำสนิท (0,0,0) ทำให้ "ตัวอักษรสีดำ/ลายเส้น
+# สีดำ" ที่คนเห็นชัดบนจอ Discord หายสาบสูญ (Camouflage) — โมเดล OCR/Vision
+# จึงอ่านไม่ออก และผู้ใช้หลบการตรวจได้ เราจึง composite ทับ #313338 เสมอ
+DISCORD_DARK_BG = (49, 51, 56)
+
+
+def _image_pixel_count(width: int, height: int) -> int:
+    """จำนวนพิกเซลรวมของภาพ."""
+    try:
+        return int(width) * int(height)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return 0
+
+
+def _check_pixel_bomb(img: "Image.Image") -> Optional[str]:
+    """ตรวจเพดานพิกเซลของภาพ (กัน Decompression Bomb / Pixel Bomb).
+
+    Pillow เตือนด้วย DecompressionBombWarning เมื่อเกิน 89,478,485 px
+    และยกเว้นด้วย DecompressionBombError เมื่อเกิน 178,956,970 px
+    แต่ทั้งสองค่าสูงเกินไปมากสำหรับคอนเทนเนอร์ 1-2 GB
+    เราจึงตั้งเพดานของตัวเองที่ MAX_IMAGE_PIXELS (default 25,000,000)
+
+    ต้องเรียก **ก่อน** .convert() / .resize() เพราะขั้นตอนเหล่านั้นคือ
+    จุดที่ RAM พุ่งจน OOM (25M px RGB = ~75 MB เพียงตัวเดียว)
+
+    Args:
+        img: PIL Image ที่เปิดแล้ว (ยังไม่ decode pixel)
+
+    Returns:
+        เหตุผลที่ปฏิเสธ (str) หรือ None ถ้าผ่าน
+    """
+    try:
+        width, height = img.size
+    except (AttributeError, TypeError, ValueError):  # pragma: no cover - defensive
+        return None
+
+    pixels = _image_pixel_count(width, height)
+    if pixels <= 0:
+        return None
+
+    if pixels > MAX_IMAGE_PIXELS:
+        return (
+            f"image dimensions {width}x{height} = {pixels:,} pixels "
+            f"exceed limit {MAX_IMAGE_PIXELS:,} (pixel bomb)"
+        )
+    return None
+
+
+def _flatten_to_rgb(img: "Image.Image") -> "Image.Image":
+    """แปลงภาพที่มี alpha เป็น RGB โดยปูพื้นหลังสีเทาโทน Discord.
+
+    ป้องกัน Alpha-Channel Dark Theme Camouflage: พิกเซลโปร่งใสที่ซ่อน
+    ข้อความสีดำจะถูกปูทับด้วย #313338 (49, 51, 56) ซึ่งเป็นสีพื้นหลังจริง
+    ของ Discord dark theme — ตัวอักษรสีดำจึงยังมองเห็นได้ (เทียบกับ
+    .convert("RGB") ที่ทำให้พื้นหลังกลายเป็นดำสนิท)
+
+    Args:
+        img: PIL Image (RGBA / LA / P-with-transparency / RGB)
+
+    Returns:
+        PIL Image mode RGB
+    """
+    mode = getattr(img, "mode", "RGB")
+
+    if mode == "RGB":
+        return img
+
+    if mode in ("RGBA", "LA"):
+        rgba = img if mode == "RGBA" else img.convert("RGBA")
+        background = Image.new("RGB", rgba.size, DISCORD_DARK_BG)
+        background.paste(rgba, mask=rgba.split()[-1])
+        return background
+
+    if mode == "P":
+        if "transparency" in img.info:
+            rgba = img.convert("RGBA")
+            background = Image.new("RGB", rgba.size, DISCORD_DARK_BG)
+            background.paste(rgba, mask=rgba.split()[-1])
+            return background
+        return img.convert("RGB")
+
+    try:
+        rgba = img.convert("RGBA")
+        background = Image.new("RGB", rgba.size, DISCORD_DARK_BG)
+        background.paste(rgba, mask=rgba.split()[-1])
+        return background
+    except Exception as exc:
+        logger.warning("Could not flatten image mode %s: %s", mode, exc)
+        return img.convert("RGB")
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: Extension Spoofing Guard — Magic Bytes
+# ---------------------------------------------------------------------------
+def is_pixel_bomb_bytes(image_bytes: bytes) -> bool:
+    """ตรวจขนาดภาพจาก bytes โดยไม่ decode (header-only) — กัน Pixel Bomb
+
+    ใช้ในขั้นตอนก่อนส่งเข้า OCR/ONNX เพื่อปฏิเสธไฟล์ที่แนบมาตั้งแต่ต้น
+    โดยไม่ต้องเสีย RAM ในการ decode เลย (Pillow เปิดแบบ lazy โดย default)
+
+    Args:
+        image_bytes: bytes ต้นไฟล์
+
+    Returns:
+        True ถ้าเป็น pixel bomb (ขนาดเกินเพดาน)
+    """
+    if not image_bytes:
+        return False
+    try:
+        img = Image.open(io.BytesIO(image_bytes))
+    except Image.DecompressionBombError:
+        return True
+    except Exception:
+        # ไม่ใช่รูปภาพที่ PIL อ่านได้ — ไม่ใช่ pixel bomb (จัดการที่อื่น)
+        return False
+
+    try:
+        return _check_pixel_bomb(img) is not None
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+
+def _sniff_magic_bytes(data: bytes) -> Optional[str]:
+    """ตรวจชนิดไฟล์จริงจาก magic bytes (ไม่เชื่อนามสกุล).
+
+    รองรับ: PNG, JPEG, GIF, RIFF/WEBP, MP4 (ftyp), EBML/WEBM, Ogg
+
+    Args:
+        data: ไบต์ต้นไฟล์ (ต้องยาวพอ)
+
+    Returns:
+        MIME type ที่ตรวจพบ หรือ None ถ้าไม่รู้จัก
+    """
+    if not data or len(data) < 4:
+        return None
+
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return "image/gif"
+    if data.startswith(b"RIFF"):
+        # RIFF ถูกใช้กับ WAV/AVI ได้ด้วย — ต้องยืนยัน "WEBP" ที่ offset 8
+        if len(data) >= 12 and data[8:12] == b"WEBP":
+            return "image/webp"
+        return None
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"  # EBML (WebM / Matroska)
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        brand = data[8:12]
+        if brand in (b"isom", b"iso2", b"mp41", b"mp42", b"avc1", b"MSNV", b"dash", b"qt  "):
+            return "video/mp4"
+    if data.startswith(b"OggS"):
+        return "video/ogg"
+    return None
+
+
+def is_media_content_valid(
+    data: bytes,
+    filename: str = "",
+    content_type: str = "",
+) -> bool:
+    """ตรวจว่าไฟล์แนบมาเป็นสื่อจริง (กัน Extension Spoofing).
+
+    ผู้ใช้สามารถเปลี่ยนนามสกุลไฟล์รูปภาพเป็น ".txt" / ".bin" เพื่อหลบ
+    การตรวจสแกนสื่อ (ถ้าระบบเชื่อแค่นามสกุล) — เราจึงต้องตรวจ
+    **ทั้ง content_type และ magic bytes ต้นไฟล์**
+
+    Args:
+        data: bytes ต้นไฟล์ (อย่างน้อย 16 ไบต์)
+        filename: ชื่อไฟล์เดิม (ใช้ดูนามสกุล)
+        content_type: content_type ที่ Discord รายงาน
+
+    Returns:
+        True ถ้าเป็นไฟล์สื่อที่ถูกต้อง (image/video)
+    """
+    sniffed = _sniff_magic_bytes(data)
+    if sniffed is None:
+        logger.warning(
+            "Rejected attachment %r — magic bytes do not match any supported media type",
+            filename,
+        )
+        return False
+
+    lower_name = (filename or "").lower()
+    is_video_name = _is_video_extension(lower_name)
+    is_image_name = _has_image_extension(lower_name)
+
+    # content_type ที่ Discord รายงานต้องสอดคล้องกับ magic bytes
+    declared = _safe_content_type(content_type).lower().split(";")[0].strip()
+    if declared:
+        declared_family = declared.split("/")[0]
+        sniffed_family = sniffed.split("/")[0]
+        if declared_family != sniffed_family:
+            logger.warning(
+                "Rejected attachment %r — content_type %r does not match sniffed type %r",
+                filename, declared, sniffed,
+            )
+            return False
+
+    # ต้องการความสอดคล้องระหว่างนามสกุลกับชนิดจริง
+    if is_video_name and sniffed.startswith("image/"):
+        logger.warning(
+            "Rejected attachment %r — video extension but sniffed image type %r",
+            filename, sniffed,
+        )
+        return False
+    if is_image_name and sniffed.startswith("video/"):
+        logger.warning(
+            "Rejected attachment %r — image extension but sniffed video type %r",
+            filename, sniffed,
+        )
+        return False
+
+    return True
+
+
 
 # ---------------------------------------------------------------------------
 # Anti-SSRF: Allowed Discord CDN / Proxy domains for image downloading
@@ -567,6 +795,94 @@ def _is_video_extension(filename: Optional[str]) -> bool:
         return False
     lower = filename.lower()
     return any(lower.endswith(ext) for ext in (".mp4", ".mov", ".webm", ".avi", ".mkv"))
+
+
+def _safe_content_type(value: Any) -> str:
+    """ดึง content_type เป็น string อย่างปลอดภัย (กัน MagicMock/None/bytes).
+
+    Discord attachment.content_type เป็น Optional[str] แต่ในเทสต์และใน
+    edge case อาจเป็น Mock object หรือ bytes — ต้องแปลงเป็น str ที่
+    อ่านได้ก่อนเสมอ
+
+    Args:
+        value: ค่าดิบของ content_type
+
+    Returns:
+        content_type เป็น string ("" ถ้าใช้ไม่ได้)
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            return value.decode("utf-8", "replace")
+        except Exception:  # pragma: no cover - defensive
+            return ""
+    # Mock objects และอื่น ๆ — ใช้แค่ชนิดข้อมูลที่เป็น string เท่านั้น
+    return ""
+
+
+def _looks_like_media_content_type(content_type: Optional[str]) -> bool:
+    """True ถ้า content_type ที่ Discord รายงานดูเป็นสื่อ (image/video).
+
+    ใช้เป็น "ทางลัด" ก่อนดาวน์โหลด — ไฟล์ที่นามสกุลถูกหลอกเป็น .txt/.bin
+    แต่ content_type ยังเป็น image/png จะไม่ถูกข้ามตั้งแต่ต้น (ตรวจ magic
+    bytes จริงต่อใน is_media_content_valid)
+
+    Args:
+        content_type: content_type จาก Discord attachment
+
+    Returns:
+        True ถ้า content_type อยู่ในกลุ่ม image/ หรือ video/
+    """
+    lowered = _safe_content_type(content_type).lower().split(";")[0].strip()
+    if not lowered:
+        return False
+    return lowered.startswith("image/") or lowered.startswith("video/")
+
+
+def _validate_downloaded_video_magic(
+    path: str,
+    filename: str = "",
+    content_type: str = "",
+) -> bool:
+    """ตรวจ magic bytes ของไฟล์วิดีโอที่ดาวน์โหลดมาจริง.
+
+    กัน Extension Spoofing: ไฟล์ .mp4 ที่จริง ๆ เป็น PNG/RGB หรือไฟล์ข้อความ
+    จะถูกปฏิเสธ (ไม่ส่งเข้า frame-extraction pipeline)
+
+    Args:
+        path: พาธไฟล์ชั่วคราวที่ดาวน์โหลดมา
+        filename: ชื่อไฟล์เดิม
+        content_type: content_type ที่ Discord รายงาน
+
+    Returns:
+        True ถ้าเป็นวิดีโอจริง
+    """
+    try:
+        with open(path, "rb") as fh:
+            header = fh.read(32)
+    except OSError as exc:
+        logger.warning("Could not read downloaded video %s: %s", path, exc)
+        return False
+
+    sniffed = _sniff_magic_bytes(header)
+    if sniffed is None or not sniffed.startswith("video/"):
+        logger.warning(
+            "Video magic bytes mismatch for %r (sniffed=%r)", filename, sniffed,
+        )
+        return False
+
+    declared = _safe_content_type(content_type).lower().split(";")[0].strip()
+    if declared and declared.split("/")[0] != "video":
+        logger.warning(
+            "Video content_type %r does not match sniffed %r for %r",
+            declared, sniffed, filename,
+        )
+        return False
+
+    return True
 
 
 def _load_ocr_in_process(model_dir_str: str) -> "_InProcessLineOCR":
@@ -1272,18 +1588,39 @@ def process_video_on_disk(temp_path: str) -> Tuple[str, float, float, Optional[s
 
 
 def _load_image_from_bytes(image_bytes: bytes) -> Optional[Image.Image]:
-    """Load image bytes into a PIL Image, handling transparency."""
+    """Load image bytes into a PIL Image, handling transparency safely.
+
+    Phase 9 hardening:
+      1. **Pixel Bomb Guard** — ตรวจจำนวนพิกเซลก่อน decode จริง ถ้าเกิน
+         MAX_IMAGE_PIXELS หรือ Pillow ยกเว้น DecompressionBombError ให้
+         คืน None อย่างปลอดภัย (กัน RAM พุ่งจน OOM คอนเทนเนอร์ดับ)
+      2. **Alpha Composite บนพื้นหลัง #313338** — ภาพโปร่งใสจะถูกปู
+         ทับด้วยสีเทาโทน Discord แทนสีดำสนิท เพื่อไม่ให้ตัวอักษร/ลายเส้น
+         สีดำที่คนเห็นชัดบนจอหายสาบสูญ (Dark Theme Camouflage)
+    """
+    if not image_bytes:
+        return None
     try:
         img = Image.open(io.BytesIO(image_bytes))
-        if img.mode in ("RGBA", "LA", "P"):
-            background = Image.new("RGB", img.size, (255, 255, 255))
-            if img.mode == "P":
-                img = img.convert("RGBA")
-            background.paste(img, mask=img.split()[-1] if img.mode == "RGBA" else None)
-            img = background
-        else:
-            img = img.convert("RGB")
+    except Image.DecompressionBombError as exc:
+        logger.warning("Blocked decompression bomb image: %s", exc)
+        return None
+    except Exception as exc:
+        logger.warning("Error loading image from bytes: %s", exc)
+        return None
+
+    try:
+        # --- Pixel Bomb Guard: ต้องตรวจก่อน .convert()/.resize() ---
+        bomb_reason = _check_pixel_bomb(img)
+        if bomb_reason:
+            logger.warning("Blocked oversized image (%s)", bomb_reason)
+            return None
+
+        img = _flatten_to_rgb(img)
         return img
+    except Image.DecompressionBombError as exc:
+        logger.warning("Blocked decompression bomb during decode: %s", exc)
+        return None
     except Exception as exc:
         logger.warning("Error loading image from bytes: %s", exc)
         return None
@@ -1436,10 +1773,12 @@ async def extract_video_from_message(
             if not _is_video_extension(filename):
                 continue
 
-            content_type = getattr(attachment, "content_type", "") or ""
+            content_type = _safe_content_type(getattr(attachment, "content_type", ""))
             if content_type and not content_type.startswith("video/"):
                 continue
 
+            # Phase 9: Extension Spoofing Guard — ไฟล์ที่นามสกุลเป็น .mp4 แต่
+            # จริง ๆ เป็นรูปภาพ (หรือไฟล์ข้อความ) ต้องถูกปฏิเสธหลังดาวน์โหลด
             size = getattr(attachment, "size", 0) or 0
             max_size_bytes = max_size_mb * 1024 * 1024
             if size > max_size_bytes:
@@ -1460,6 +1799,18 @@ async def extract_video_from_message(
                 continue
 
             temp_path, file_hash = download_result
+
+            # ตรวจ magic bytes ของไฟล์ที่ดาวน์โหลดมาจริง (ไม่เชื่อนามสกุล)
+            if not _validate_downloaded_video_magic(temp_path, filename, content_type):
+                logger.warning(
+                    "Rejected spoofed video attachment %r (magic bytes mismatch)",
+                    filename,
+                )
+                try:
+                    Path(temp_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
 
             cached = await _video_cache_get(file_hash)
             if cached is not None:
@@ -1501,6 +1852,17 @@ __all__ = [
     "_load_image_from_bytes",
     "_extract_frames_from_gif",
     "_ocr_image_bytes_internal",
+    # Phase 9: Red-Team hardening
+    "DISCORD_DARK_BG",
+    "MAX_IMAGE_PIXELS",
+    "_check_pixel_bomb",
+    "_flatten_to_rgb",
+    "_image_pixel_count",
+    "_is_public_ip",
+    "_looks_like_media_content_type",
+    "_sniff_magic_bytes",
+    "_validate_downloaded_video_magic",
+    "is_media_content_valid",
     "ocr_image_bytes",
     "ocr_media_bytes",
     "extract_media_from_message",
@@ -1562,7 +1924,9 @@ async def extract_media_from_message(
     ocr_results: List[Tuple[str, float, float]] = []
     seen_urls: set[str] = set()
 
-    async def _process_image_bytes(url: str, filename: str) -> bool:
+    async def _process_image_bytes(
+        url: str, filename: str, content_type: str = ""
+    ) -> bool:
         """Download + OCR+NSFW a single image URL. Returns True if processed."""
         if url in seen_urls:
             logger.debug("Skipping duplicate URL in message: %s", url)
@@ -1571,6 +1935,19 @@ async def extract_media_from_message(
 
         image_bytes = await download_image_bytes(url, timeout=timeout, max_size=max_size)
         if not image_bytes:
+            return False
+        # Phase 9: Extension Spoofing Guard — ตรวจ magic bytes + content_type
+        if not is_media_content_valid(image_bytes, filename, content_type):
+            logger.warning(
+                "Rejected spoofed media attachment %r (magic bytes/content_type mismatch)",
+                filename,
+            )
+            return False
+        # Phase 9: Pixel Bomb Guard — ปฏิเสธก่อนส่งเข้า OCR/ONNX (ไม่ต้อง decode)
+        if is_pixel_bomb_bytes(image_bytes):
+            logger.warning(
+                "Rejected oversized image attachment %r (pixel bomb)", filename
+            )
             return False
         text, nsfw, nsfl = await ocr_media_bytes(
             image_bytes, filename=filename, user_id=user_id, max_size=max_size
@@ -1587,7 +1964,10 @@ async def extract_media_from_message(
             filename = getattr(attachment, "filename", "") or ""
             if _is_video_extension(filename):
                 continue
-            if not _has_image_extension(filename):
+            # Phase 9: ไม่เชื่อนามสกุลอย่างเดียว — ไฟล์ที่นามสกุลไม่ใช่รูปภาพ
+            # อาจเป็นรูปภาพที่ถูกหลอกนามสกุล จึงต้องดาวน์โหลดมาตรวจ magic bytes
+            content_type = _safe_content_type(getattr(attachment, "content_type", ""))
+            if not _has_image_extension(filename) and not _looks_like_media_content_type(content_type):
                 continue
             size = getattr(attachment, "size", 0) or 0
             if size > max_size:
@@ -1595,9 +1975,75 @@ async def extract_media_from_message(
             url = getattr(attachment, "url", None)
             if not url:
                 continue
-            await _process_image_bytes(url, filename)
+            await _process_image_bytes(url, filename, content_type)
     except Exception as exc:
         logger.warning("Error processing attachments: %s", exc)
+
+    # (a2) Phase 9: Forwarded Messages (message_snapshots) — สื่อที่แนบมากับ
+    # ข้อความที่ถูก "ส่งต่อ" อยู่ใน snapshot.attachments / snapshot.embeds /
+    # snapshot.stickers ไม่ใช่ชั้นนอกของ message → ต้องสแกนด้วย
+    try:
+        snapshots = getattr(message, "message_snapshots", None) or []
+        for snapshot in snapshots:
+            if snapshot is None:
+                continue
+            snap_id = getattr(snapshot, "created_at", None)
+            snap_label = f"snapshot_{getattr(snap_id, 'timestamp', lambda: 0)()}"
+
+            # ไฟล์แนบของข้อความที่ถูกส่งต่อ
+            snap_attachments = getattr(snapshot, "attachments", None) or []
+            for attachment in snap_attachments:
+                if len(ocr_results) >= max_images:
+                    break
+                filename = getattr(attachment, "filename", "") or ""
+                if _is_video_extension(filename):
+                    continue
+                content_type = getattr(attachment, "content_type", "") or ""
+                if not _has_image_extension(filename) and not _looks_like_media_content_type(content_type):
+                    continue
+                size = getattr(attachment, "size", 0) or 0
+                if size > max_size:
+                    continue
+                url = getattr(attachment, "url", None)
+                if not url:
+                    continue
+                await _process_image_bytes(url, f"{snap_label}_{filename}", content_type)
+
+            # สติกเกอร์ของข้อความที่ถูกส่งต่อ
+            snap_stickers = getattr(snapshot, "stickers", None) or []
+            for sticker in snap_stickers:
+                if len(ocr_results) >= max_images:
+                    break
+                sticker_format = getattr(sticker, "format", None)
+                if sticker_format is not None:
+                    format_str = str(sticker.format).lower()
+                    if "lottie" in format_str or "json" in format_str:
+                        continue
+                sticker_url = getattr(sticker, "url", None) or getattr(sticker, "image_url", None)
+                if not sticker_url:
+                    continue
+                await _process_image_bytes(
+                    sticker_url, f"{snap_label}_sticker_{getattr(sticker, 'id', 'unknown')}"
+                )
+
+            # Embed ของข้อความที่ถูกส่งต่อ
+            snap_embeds = getattr(snapshot, "embeds", None) or []
+            for embed in snap_embeds:
+                if len(ocr_results) >= max_images:
+                    break
+                embed_image = getattr(embed, "image", None)
+                url = None
+                if embed_image:
+                    url = getattr(embed_image, "proxy_url", None) or getattr(embed_image, "url", None)
+                if not url:
+                    url = getattr(embed, "url", None)
+                    if url and not _has_image_extension(url):
+                        continue
+                if not url:
+                    continue
+                await _process_image_bytes(url, f"{snap_label}_embed_image")
+    except Exception as exc:
+        logger.warning("Error processing forwarded message snapshots: %s", exc)
 
     # (b) Stickers — ข้ามสติกเกอร์ Lottie (.json) อย่างปลอดภัย ไม่โยน Error
     try:
@@ -1654,6 +2100,12 @@ def extract_sticker_names(message) -> List[str]:
     names: List[str] = []
     try:
         stickers = getattr(message, "stickers", []) or []
+        # Phase 9: สติกเกอร์ของข้อความที่ถูก "ส่งต่อ" (message_snapshots)
+        # ก็ต้องถูกรวมเข้าบริบทด้วย
+        snapshots = getattr(message, "message_snapshots", None) or []
+        for snapshot in snapshots:
+            if snapshot is not None:
+                stickers = list(stickers) + list(getattr(snapshot, "stickers", None) or [])
         for sticker in stickers:
             # ข้ามสติกเกอร์ Lottie (รูปแบบ JSON)
             sticker_format = getattr(sticker, "format", None)
@@ -1679,6 +2131,9 @@ import socket
 from urllib.parse import urljoin, urlparse
 
 # Private/Reserved IP ranges (Anti-SSRF)
+# NOTE (Phase 9): รายการนี้ใช้เป็น "ชั้นแรก" เท่านั้น — การตรวจจริงใช้
+# ipaddress.ip_address().is_global ซึ่งครอบคลุมทุกช่องว่าง (รวมช่วงที่
+# เพิ่มใหม่ในอนาคต) ดู _is_public_ip ด้านล่าง
 _PRIVATE_IP_RANGES = [
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -1692,10 +2147,49 @@ _PRIVATE_IP_RANGES = [
 
 
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """ตรวจสอบว่าเป็น Public Global IP จริง (ไม่ใช่ Private/Reserved)."""
-    for net in _PRIVATE_IP_RANGES:
-        if ip in net:
+    """ตรวจสอบว่าเป็น Public Global IP จริง (ไม่ใช่ Private/Reserved).
+
+    Phase 9 hardening — ช่องโหว่ที่แก้:
+
+      1. **ช่องโหว่ IPv4-mapped IPv6** — `::ffff:127.0.0.1` และ
+         `::ffff:169.254.169.254` (cloud metadata!) ผ่านการตรวจด้วยรายการ
+         ช่วงแบบ manual เพราะ `ip in ip_network("127.0.0.0/8")` คืน False
+         สำหรับ IPv6Address — ตอนนี้เราตรวจ `ip.ipv4_mapped` ด้วย
+      2. **CGNAT 100.64.0.0/10** — ไม่อยู่ในรายการ manual เดิม
+      3. **0.0.0.0/8** — "this network" ไม่อยู่ในรายการ manual เดิม
+      4. **Documentation / Reserved** — 2001:db8::/32, 240.0.0.0/4 ฯลฯ
+
+    แนวทางหลัก: ใช้ `ipaddress.ip_address()` + `not ip.is_global` ซึ่งเป็น
+    มาตรฐานของ Python ที่ครอบคลุมทุก reserved range ทั้ง IPv4/IPv6
+    แล้วเสริมการตรวจ `ipv4_mapped` สำหรับ IPv6
+
+    Args:
+        ip: ipaddress object ที่ผ่านการ parse แล้ว
+
+    Returns:
+        True ถ้าเป็น public global IP ที่ปลอดภัยที่จะยิง HTTP ไปหา
+    """
+    # --- IPv6 ที่ห่อ IPv4 (::ffff:127.0.0.1) ต้องตรวจ IPv4 ข้างในด้วย ---
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        if not mapped.is_global:
             return False
+        # mapped IP ที่เป็น global ถือว่าผ่าน (เช่น ::ffff:8.8.8.8)
+        return True
+
+    # --- ชั้นหลัก: ใช้ is_global ของ stdlib (ครอบคลุมทุก reserved range) ---
+    if not ip.is_global:
+        return False
+
+    # --- ชั้นเสริม: รายการช่วงแบบ explicit (กัน edge case ของ is_global) ---
+    for net in _PRIVATE_IP_RANGES:
+        try:
+            if ip in net:
+                return False
+        except TypeError:
+            # คนละ address family (IPv4Address เทียบ IPv6Network) — ข้าม
+            continue
+
     return True
 
 

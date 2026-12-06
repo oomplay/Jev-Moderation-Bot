@@ -50,6 +50,11 @@ from media_utils import (
     download_image_bytes,
     _image_bytes_to_thumbnail_data_uri,
 )
+from unicode_sanitizer import (
+    hostname_variants,
+    normalize_text,
+    normalized_hash_key,
+)
 from views import AppealSubmitButton
 from typesafe import (
     AsyncTypeSafe,
@@ -291,8 +296,16 @@ def _is_locally_safe_content(content: str) -> bool:
       - ตัวเลขล้วน (เช่น \"55555\", \"123\")
       - อีโมจิ/สัญลักษณ์/วรรคตอนล้วน (ไม่มีตัวอักษร)
       - คำขานรับสั้นๆ ที่ปลอดภัยแน่นอน (เช่น \"ครับ\", \"ค่ะ\", \"ok\", \"โอเค\")
+
+    Phase 9: ต้อง sanitize อักขระล่องหน / homoglyph / Zalgo ก่อนตรวจ
+    ไม่เช่นนั้นผู้ใช้สามารถแทรก zero-width เพื่อหลบ pre-filter
+    (ข้อความจะถูกส่งต่อให้ Big LLM ซึ่งเสียโควตาโดยไม่จำเป็น)
     """
-    stripped = content.strip()
+    if not content:
+        return True
+
+    # Phase 9: sanitize ก่อนตรวจ — zero-width / homoglyph / Zalgo
+    stripped = normalize_text(content).strip()
     if not stripped:
         return True  # empty -> skip
 
@@ -337,7 +350,10 @@ async def _check_anti_flood(
 
     user_id = message.author.id
     now = datetime.datetime.now(datetime.timezone.utc).timestamp()
-    content = (message.content or "").strip()
+    # Phase 9: ใช้ normalized hash key — ข้อความที่แทรก zero-width / homoglyph
+    # ต้องถูกนับเป็น "ข้อความซ้ำ" เหมือนกัน ไม่เช่นนั้นผู้ใช้หลบ
+    # FLOOD_MAX_DUPLICATES ได้
+    content = normalized_hash_key(message.content or "")
 
     # --- Flood: message count within window ---
     timestamps = _FLOOD_USER_TIMESTAMPS.get(user_id, [])
@@ -412,7 +428,21 @@ async def _extract_blocked_url(
         author_permissions: Author's permissions in the channel (for admin check).
     """
     content = message.content or ""
-    urls = _URL_RE.findall(content)
+    # Phase 9: ต้องดึง URL จากข้อความที่ผ่านการ sanitize แล้ว — ไม่เช่นนั้น
+    # zero-width / homoglyph จะทำให้ regex มองไม่เห็น URL ที่อยู่ใน
+    # BLOCKED_DOMAINS หรือ Discord invite
+    sanitized_content = normalize_text(content)
+    urls = _URL_RE.findall(sanitized_content)
+
+    # URL ที่ซ่อนอยู่ในข้อความที่ถูก forward (message_snapshots) ก็ต้องตรวจ
+    snapshot_text = _extract_snapshot_text(message)
+    if snapshot_text:
+        urls.extend(_URL_RE.findall(normalize_text(snapshot_text)))
+
+    # URL ที่อยู่ในโพล (คำถาม/ตัวเลือก) ก็ต้องตรวจ
+    poll_text = _extract_poll_text(message)
+    if poll_text:
+        urls.extend(_URL_RE.findall(normalize_text(poll_text)))
 
     # Build blocked domain set fresh each call (allows runtime config changes in tests)
     blocked_domains = {
@@ -436,7 +466,15 @@ async def _extract_blocked_url(
     # Pre-fetch guild invites from TTL cache (only if BLOCK_DISCORD_INVITES is on)
     # Only call guild.invites() on cache miss AND when message has invite-like URL — avoids Discord API rate limit
     guild_invites_codes: Optional[set[str]] = None
-    has_invite_link = bool(_DISCORD_INVITE_RE.search(content))
+    has_invite_link = bool(_DISCORD_INVITE_RE.search(sanitized_content))
+    if snapshot_text:
+        has_invite_link = has_invite_link or bool(
+            _DISCORD_INVITE_RE.search(normalize_text(snapshot_text))
+        )
+    if poll_text:
+        has_invite_link = has_invite_link or bool(
+            _DISCORD_INVITE_RE.search(normalize_text(poll_text))
+        )
     if _config.BLOCK_DISCORD_INVITES and guild is not None and has_invite_link:
         guild_invites_codes = _guild_invites_get(guild.id)
         if guild_invites_codes is None:
@@ -455,11 +493,16 @@ async def _extract_blocked_url(
             logger.warning("Error parsing URL hostname in moderator: %s", exc)
             continue
 
+        # Phase 9: เทียบโดเมนกับ "ทุกรูปแบบที่เป็นไปได้" (raw / zero-width-stripped
+        # / confusable-folded) เพื่อกันการหลบด้วยอักขระล่องหนและโฮโมกลิฟ
+        host_variants = hostname_variants(host)
+
         # Check blocked domains
         if blocked_domains:
             for blocked in blocked_domains:
-                if host_lower == blocked or host_lower.endswith("." + blocked):
-                    return url
+                for variant in host_variants:
+                    if variant == blocked or variant.endswith("." + blocked):
+                        return url
 
         # Check Discord invites
         if _config.BLOCK_DISCORD_INVITES and _DISCORD_INVITE_RE.match(url):
@@ -514,6 +557,129 @@ def _extract_embed_text(message: discord.Message) -> Optional[str]:
     if len(combined) > 400:
         combined = combined[:400].rstrip() + "..."
     return combined or None
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: Discord Special Features — Forwarded Messages & Polls
+# ---------------------------------------------------------------------------
+def _extract_snapshot_messages(message: discord.Message) -> List[Any]:
+    """ดึงข้อความที่ถูก "ส่งต่อ" (Forwarded Message) ออกมาจาก message_snapshots.
+
+    Discord เก็บเนื้อหาของข้อความที่ถูก forward ไว้ใน ``message.message_snapshots``
+    โดย **ชั้นนอก** (``message.content`` / ``message.attachments`` / ``message.embeds``
+    / ``message.stickers``) จะว่างเปล่าทั้งหมด
+
+    ก่อน Phase 9 ระบบมองไม่เห็นเนื้อหาข้อความที่ forward มาเลย → ผู้ใช้
+    สามารถส่งต่อข้อความคำหยาบ (พร้อมรูป NSFW) เพื่อหลบการตรวจได้ทั้งหมด
+
+    Args:
+        message: Discord message
+
+    Returns:
+        รายการ MessageSnapshot (อาจว่าง)
+    """
+    snapshots = getattr(message, "message_snapshots", None) or []
+    result: List[Any] = []
+    try:
+        for snapshot in snapshots:
+            if snapshot is not None:
+                result.append(snapshot)
+    except Exception as exc:
+        logger.warning("Error reading message_snapshots: %s", exc)
+    return result
+
+
+def _extract_snapshot_text(message: discord.Message) -> Optional[str]:
+    """ดึงข้อความจากข้อความที่ถูก forward มารวมตรวจความสุภาพ/URL Guard.
+
+    Args:
+        message: Discord message
+
+    Returns:
+        ข้อความที่รวมจาก snapshots (จำกัดความยาว) หรือ None
+    """
+    snapshots = _extract_snapshot_messages(message)
+    if not snapshots:
+        return None
+
+    parts: List[str] = []
+    for snapshot in snapshots:
+        content = getattr(snapshot, "content", None)
+        if isinstance(content, str) and content.strip():
+            parts.append(content.strip())
+
+    if not parts:
+        return None
+
+    combined = "\n".join(parts)
+    if len(combined) > 1000:
+        combined = combined[:1000].rstrip() + "..."
+    return combined or None
+
+
+def _extract_poll_text(message: discord.Message) -> Optional[str]:
+    """ดึงคำถามและตัวเลือกคำตอบทั้งหมดจาก Discord Poll.
+
+    ``message.poll.question.text`` คือคำถาม และ ``message.poll.answers[i].media.text``
+    คือตัวเลือกคำตอบ — ทั้งสองส่วนเป็น "ข้อความที่ผู้ใช้เขียน" จึงต้องผ่าน
+    การตรวจความสุภาพและ URL Guard เหมือนข้อความปกติ
+
+    Args:
+        message: Discord message
+
+    Returns:
+        ข้อความที่รวมคำถาม+ตัวเลือก (จำกัดความยาว) หรือ None
+    """
+    poll = getattr(message, "poll", None)
+    if poll is None:
+        return None
+
+    parts: List[str] = []
+
+    question = getattr(poll, "question", None)
+    question_media = getattr(question, "text", None)
+    if isinstance(question_media, str) and question_media.strip():
+        parts.append(f"[คำถามโพล] {question_media.strip()}")
+
+    answers = getattr(poll, "answers", None) or []
+    try:
+        for answer in answers:
+            media = getattr(answer, "media", None)
+            answer_text = getattr(media, "text", None)
+            if not isinstance(answer_text, str):
+                answer_text = getattr(answer, "text", None)
+            if isinstance(answer_text, str) and answer_text.strip():
+                parts.append(f"[ตัวเลือกโพล] {answer_text.strip()}")
+    except Exception as exc:
+        logger.warning("Error reading poll answers: %s", exc)
+
+    if not parts:
+        return None
+
+    combined = "\n".join(parts)
+    if len(combined) > 1000:
+        combined = combined[:1000].rstrip() + "..."
+    return combined or None
+
+
+def _message_has_hidden_payload(message: discord.Message) -> bool:
+    """True ถ้าข้อความมี "เนื้อหาซ่อน" ที่ต้องสแกนเสมอ (snapshot / poll).
+
+    Safe Pre-filter **ต้องไม่ข้าม** ข้อความที่มี snapshot หรือ poll
+    แม้ข้อความชั้นนอกจะสุภาพก็ตาม
+
+    Args:
+        message: Discord message
+
+    Returns:
+        True ถ้ามี snapshot หรือ poll
+    """
+    if _extract_snapshot_messages(message):
+        return True
+    if getattr(message, "poll", None) is not None:
+        return True
+    return False
+
 
 
 def _sanitize_user_content_for_prompt(content: str) -> str:
@@ -587,8 +753,30 @@ def build_state_summary(
     if message.content.strip():
         safe_content = _sanitize_user_content_for_prompt(message.content)
         state_lines.append(safe_content)
+
+    # Phase 9: ข้อความที่ถูก "ส่งต่อ" (Forwarded Message) — เนื้อหาอยู่ใน
+    # message_snapshots ไม่ใช่ message.content ต้องส่งให้ LLM เห็นด้วย
+    snapshot_text = _extract_snapshot_text(message)
+    if snapshot_text:
+        safe_snapshot = _sanitize_user_content_for_prompt(snapshot_text)
+        state_lines.append(f"[ข้อความที่ถูกส่งต่อ (Forwarded Message)]: {safe_snapshot}")
+
+    # Phase 9: โพล — คำถามและตัวเลือกคำตอบทั้งหมด
+    poll_text = _extract_poll_text(message)
+    if poll_text:
+        safe_poll = _sanitize_user_content_for_prompt(poll_text)
+        state_lines.append(f"[เนื้อหาโพล]: {safe_poll}")
+
     # default when nothing at all
-    if not embed_text and not sticker_names and not ocr_text and not video_ocr_text and not message.content.strip():
+    if (
+        not embed_text
+        and not sticker_names
+        and not ocr_text
+        and not video_ocr_text
+        and not snapshot_text
+        and not poll_text
+        and not message.content.strip()
+    ):
         state_lines.append("[ไม่มีข้อความและไม่มีสื่อภาพประกอบ]")
 
     return "\n".join(state_lines)
@@ -1018,9 +1206,19 @@ class MessageModerator:
                 message.guild.id if message.guild else "DM",
             )
 
+        # Phase 9: ข้อความที่ถูก forward หรือโพล มี "เนื้อหา" ที่ต้องตรวจ
+        _has_snapshot_text = _extract_snapshot_text(message) is not None
+        _has_poll_text = _extract_poll_text(message) is not None
+
         # Skip API call ONLY if: no text, no OCR text, AND both scores < gray zone low (clean image)
-        if not message.content.strip() and not combined_ocr_text \
-                and max_nsfw_score < NSFW_GRAY_ZONE_LOW and max_nsfl_score < NSFW_GRAY_ZONE_LOW:
+        if (
+            not message.content.strip()
+            and not combined_ocr_text
+            and not _has_snapshot_text
+            and not _has_poll_text
+            and max_nsfw_score < NSFW_GRAY_ZONE_LOW
+            and max_nsfl_score < NSFW_GRAY_ZONE_LOW
+        ):
             logger.info(
                 "Skip API call — clean image (nsfw=%.4f nsfl=%.4f < %.2f) and no text for message %s in guild %s",
                 max_nsfw_score,
@@ -1665,8 +1863,24 @@ class MessageModerator:
         has_attachments = bool(message.attachments)
         has_embeds = bool(message.embeds)
         has_stickers = bool(getattr(message, "stickers", None))
-        has_url = "http://" in (message.content or "").lower() or "https://" in (message.content or "").lower()
-        if message.content.strip() and _is_locally_safe_content(message.content) and not has_attachments and not has_embeds and not has_stickers and not has_url:
+        # Phase 9: URL ต้องตรวจจากข้อความที่ sanitize แล้ว + รวม snapshot/poll
+        _scan_content = normalize_text(message.content or "")
+        _snapshot_text = _extract_snapshot_text(message)
+        _poll_text = _extract_poll_text(message)
+        _hidden_text = " ".join(t for t in (_snapshot_text, _poll_text) if t)
+        _all_text = f"{_scan_content} {_hidden_text}".lower()
+        has_url = "http://" in _all_text or "https://" in _all_text
+        # Phase 9: ข้อความที่มี snapshot หรือ poll ห้ามถูก pre-filter ข้ามเด็ดขาด
+        has_hidden_payload = _message_has_hidden_payload(message)
+        if (
+            message.content.strip()
+            and _is_locally_safe_content(message.content)
+            and not has_attachments
+            and not has_embeds
+            and not has_stickers
+            and not has_url
+            and not has_hidden_payload
+        ):
             logger.debug(
                 "Skip API call — locally safe content: %r", message.content[:80]
             )
@@ -1740,8 +1954,12 @@ class MessageModerator:
 
         # Skip API call ONLY if: no text, no OCR text, AND NSFW < gray zone low
         # (considering skip_nsfw) AND NSFL < gray zone low — clean image.
+        # Phase 9: ข้อความที่ถูก forward หรือโพล มี "เนื้อหา" ที่ต้องตรวจ
+        _has_snapshot_text = _extract_snapshot_text(message) is not None
+        _has_poll_text = _extract_poll_text(message) is not None
         if (not VISION_GROSS_CHECK_ENABLED or not vision_images) \
                 and not message.content.strip() and not combined_ocr_text \
+                and not _has_snapshot_text and not _has_poll_text \
                 and effective_nsfw < NSFW_GRAY_ZONE_LOW and max_nsfl_score < NSFW_GRAY_ZONE_LOW:
             logger.info(
                 "Skip API call — clean image (nsfw=%.4f nsfl=%.4f < %.2f) and no text for message %s in guild %s",

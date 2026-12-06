@@ -225,6 +225,16 @@ D1_QUEUE_TIMEOUT: float = float(os.environ.get("D1_QUEUE_TIMEOUT", "1.5"))
 # จำกัดจำนวนยิงสูงสุดต่อ 60 วินาทีในฝั่งบอท (เผื่อระยะปลอดภัยจากเพดาน 30 req/min)
 D1_MAX_RPM: int = int(os.environ.get("D1_MAX_RPM", "28"))
 
+# --- Phase 9: Red-Team Adversarial Hardening ---
+# เพดานจำนวนพิกเซลสูงสุดของรูปภาพ (กัน Pixel Bomb / Decompression Bomb)
+# รูปภาพที่ใหญ่กว่านี้จะถูกปฏิเสธก่อนถึงขั้น .convert() (ไม่กิน RAM พุ่งจน OOM)
+MAX_IMAGE_PIXELS: int = int(os.environ.get("MAX_IMAGE_PIXELS", str(25_000_000)))
+# จำนวนชั้นของ combining marks ที่อนุญาต (กัน Zalgo — ตัวอักษรซ้อนกันหลายชั้น)
+MAX_COMBINING_MARKS: int = int(os.environ.get("MAX_COMBINING_MARKS", "3"))
+# ความยาวสูงสุดของข้อความผู้ใช้ที่ยังอนุญาตให้ d1 ตัดสิน SAFE ได้เอง (วินาที/ตัวอักษร)
+# ยาวเกินนี้ → บังคับ defer ให้ Big LLM ตรวจทาน (กัน Dilution + Prompt Injection)
+D1_MAX_SAFE_INPUT_CHARS: int = int(os.environ.get("D1_MAX_SAFE_INPUT_CHARS", "500"))
+
 # ---------------------------------------------------------------------------
 # Appeal System — ระบบยื่นอุทธรณ์โทษผ่าน DM
 # ---------------------------------------------------------------------------

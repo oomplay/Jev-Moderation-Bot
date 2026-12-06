@@ -95,12 +95,17 @@ def mock_storyboard_b64():
 
 @pytest.mark.asyncio
 async def test_extract_video_from_message_returns_storyboard(
-    mock_discord_message_with_video, mock_storyboard_b64
+    mock_discord_message_with_video, mock_storyboard_b64, tmp_path
 ):
+    # Phase 9: ไฟล์วิดีโอที่ดาวน์โหลดมาต้องมี magic bytes ที่ถูกต้อง
+    # (ftyp สำหรับ MP4) ไม่เช่นนั้นจะถูกปฏิเสธเรื่อง Extension Spoofing
+    fake_video = tmp_path / "fake.mp4"
+    fake_video.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2avc1mp41")
+
     with patch("media_utils.download_video_to_disk") as mock_download:
         with patch("tempfile.NamedTemporaryFile") as mock_temp:
-            mock_temp.return_value.__enter__.return_value.name = "/tmp/fake.mp4"
-            mock_download.return_value = ("/tmp/fake.mp4", "fake_hash_123")
+            mock_temp.return_value.__enter__.return_value.name = str(fake_video)
+            mock_download.return_value = (str(fake_video), "fake_hash_123")
 
             with patch("media_utils.asyncio.to_thread") as mock_to_thread:
                 storyboard_uri = f"data:image/jpeg;base64,{mock_storyboard_b64}"

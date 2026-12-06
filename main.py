@@ -25,6 +25,7 @@ import asyncio
 import aiosqlite
 import csv
 import datetime
+import hashlib
 import io
 import json
 import logging
@@ -211,22 +212,29 @@ def _is_nickname_locally_blocked(nickname: str, guild_id: int) -> bool:
     if guild_id:
         blocked_domains |= _DB_BLOCKED_DOMAINS.get(guild_id, set())
 
-    urls = _URL_RE.findall(nickname)
+    # Phase 9: sanitize อักขระล่องหน / homoglyph / Zalgo ก่อนตรวจ —
+    # ไม่เช่นนั้นผู้ใช้ตั้งชื่อเล่นเป็น "banne\u200bd.com" เพื่อหลบได้
+    from unicode_sanitizer import hostname_variants, normalize_text
+
+    sanitized = normalize_text(nickname)
+
+    urls = _URL_RE.findall(sanitized)
     for url in urls:
         try:
             host = urlparse(url).hostname or ""
-            host_lower = host.lower()
         except Exception as exc:
             logger.warning("Error parsing URL hostname: %s", exc)
             continue
-        for blocked in blocked_domains:
-            if host_lower == blocked or host_lower.endswith("." + blocked):
-                return True
+        # เทียบทุกรูปแบบที่เป็นไปได้ (raw / zero-width-stripped / confusable-folded)
+        for variant in hostname_variants(host):
+            for blocked in blocked_domains:
+                if variant == blocked or variant.endswith("." + blocked):
+                    return True
         # Check Discord invite links
         if _DISCORD_INVITE_RE.match(url):
             return True
     # ตรวจสอบโดเมนแบบเปล่าๆ (ไม่มี http:// prefix) ในชื่อเล่น
-    nickname_lower = nickname.lower()
+    nickname_lower = sanitized.lower()
     for blocked in blocked_domains:
         if blocked in nickname_lower:
             return True
@@ -421,7 +429,11 @@ async def _process_nickname_guard(member: discord.Member, nickname: str, is_join
     if _is_nickname_just_changed(member.id):
         return
 
-    nickname_lower = nickname.lower().strip()
+    # Phase 9: ใช้ normalized key — ชื่อเล่นที่ต่างกันแค่ zero-width / homoglyph
+    # ต้องถือว่าเป็นชื่อเดียวกัน (ไม่เช่นนั้นหลบ LRU cache + URL Guard ได้)
+    from unicode_sanitizer import normalized_hash_key
+
+    nickname_lower = normalized_hash_key(nickname)
     if not nickname_lower:
         return
 
@@ -468,8 +480,35 @@ async def _process_nickname_guard(member: discord.Member, nickname: str, is_join
 # ---------------------------------------------------------------------------
 # on_message_edit dedup / debounce / rate-limit state
 # ---------------------------------------------------------------------------
-# Dedup set: message IDs already moderated via on_message_edit
-_recently_moderated: set[int] = set()
+# Phase 9: เดิม `_recently_moderated` เป็น set[int] ธรรมดา — เมื่อ on_message
+# เห็นข้อความใดข้อความหนึ่งแล้ว id จะอยู่ในเซ็ต **ตลอดไป** จนกว่าเซ็ตจะ
+# ล้าง (ที่ 1,000 รายการ) ทำให้ on_message_edit ข้ามทุกครั้ง → ทั้งเคส
+# (ข) delayed embeds และ (ค) content changed ไม่เคยทำงานจริง
+#
+# ผู้ใช้จึงหลบการตรวจได้ด้วยการพิมพ์ข้อความสุภาพก่อน แล้วค่อย Edit
+# เป็นคำหยาบหลังผ่านไป 10 นาที (ข้อความเดิมไม่ถูกตรวจซ้ำอีกเลย)
+#
+# แก้โดยเก็บ "ลายนิ้วมือของสถานะที่สแกนแล้ว" (content + embeds) แทน id เปล่า ๆ
+# — ข้ามเฉพาะเมื่อสถานะเหมือนเดิมทุกประการ ไม่ใช่แค่ id เดียวกัน
+_recently_moderated: dict[int, str] = {}
+
+
+def _message_scan_fingerprint(message: discord.Message) -> str:
+    """ลายนิ้วมือของ "สถานะ" ข้อความที่ถูกสแกน (content + embeds)
+
+    ใช้แทนการเทียบแค่ message.id เพื่อให้:
+      • เนื้อหาเปลี่ยน (กรณี ค) → ต้องสแกนใหม่เสมอ ไม่ว่าจะผ่านไปนานแค่ไหน
+      • embed ใหม่ปรากฏ (กรณี ข) → ต้องสแกนใหม่ (อาจมี NSFW ใน embed)
+      • เหตุการณ์ซ้ำจริง ๆ (สถานะเหมือนเดิมทุกอย่าง) → ข้ามได้
+    """
+    content = getattr(message, "content", "") or ""
+    embeds = getattr(message, "embeds", None) or []
+    embed_sig = "|".join(
+        f"{getattr(e, 'url', '') or ''}:{getattr(e, 'title', '') or ''}"
+        for e in embeds
+    )
+    raw = f"{content}\x00{embed_sig}"
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()
 
 # Per-message moderation locks (LRU, max 500 entries) — prevents on_message and
 # on_message_edit from processing the same message.id simultaneously.
@@ -607,8 +646,11 @@ async def on_message(message: discord.Message) -> None:
     # 3. Run moderation pipeline with per-message lock (prevents race with on_message_edit)
     lock = await _get_message_lock(message.id)
     async with lock:
-        # Dedup: skip if already moderated (e.g., by on_message_edit)
-        if message.id in _recently_moderated:
+        # Dedup: skip only if the EXACT same state was already scanned
+        # (Phase 9: เทียบ "ลายนิ้วมือของสถานะ" ไม่ใช่แค่ message.id —
+        #  ไม่เช่นนั้นข้อความที่ถูก Edit จะไม่ถูกตรวจซ้ำเลย)
+        _fingerprint = _message_scan_fingerprint(message)
+        if _recently_moderated.get(message.id) == _fingerprint:
             if not was_moderated:
                 await bot.process_commands(message)
             return
@@ -617,8 +659,8 @@ async def on_message(message: discord.Message) -> None:
         except Exception as exc:
             logger.exception("Unexpected error in moderation handler: %s", exc)
             was_moderated = False
-        # Mark as moderated to prevent on_message_edit from re-processing
-        _recently_moderated.add(message.id)
+        # Mark the scanned state to prevent duplicate processing of the SAME state
+        _recently_moderated[message.id] = _fingerprint
         # Clean up old entries occasionally
         if len(_recently_moderated) > 1000:
             _recently_moderated.clear()
@@ -690,19 +732,29 @@ async def on_message_edit(before: discord.Message, after: discord.Message) -> No
         # Note: In production, we'd check if the message was edited again during the sleep.
         # For simplicity, we proceed with the current state of `after`.
 
-    # Dedup: avoid processing the same message twice (already handled by on_message)
-    if after.id in _recently_moderated:
-        logger.info("Message %s already moderated — skipping on_message_edit", after.id)
+    # Phase 9: Dedup เปรียบเทียบ "สถานะ" ไม่ใช่แค่ id — ข้อความที่ถูก Edit
+    # (ไม่ว่าจะผ่านไปกี่นาที) ต้องถูกตรวจใหม่เสมอ ไม่เช่นนั้นผู้ใช้สามารถ
+    # พิมพ์ข้อความสุภาพก่อน แล้วค่อยกด Edit เป็นคำหยาบเพื่อหลบการตรวจ
+    _fingerprint = _message_scan_fingerprint(after)
+    if _recently_moderated.get(after.id) == _fingerprint:
+        logger.info(
+            "Message %s already scanned in this exact state — skipping on_message_edit",
+            after.id,
+        )
         return
 
     # Acquire per-message lock (shared with on_message)
     lock = await _get_message_lock(after.id)
     async with lock:
         # Double-check after acquiring lock (prevents race condition)
-        if after.id in _recently_moderated:
-            logger.info("Message %s already moderated under lock — skipping", after.id)
+        _fingerprint = _message_scan_fingerprint(after)
+        if _recently_moderated.get(after.id) == _fingerprint:
+            logger.info(
+                "Message %s already scanned in this exact state under lock — skipping",
+                after.id,
+            )
             return
-        _recently_moderated.add(after.id)
+        _recently_moderated[after.id] = _fingerprint
         # Clean up old entries occasionally
         if len(_recently_moderated) > 1000:
             _recently_moderated.clear()

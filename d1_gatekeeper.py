@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -44,6 +45,10 @@ from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 import httpx
 
 import config
+from unicode_sanitizer import (
+    contains_invisible_or_zalgo,
+    normalize_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -135,6 +140,89 @@ def contains_base64(payload: Any) -> bool:
 # ---------------------------------------------------------------------------
 D1_QUESTION_ID_POLITENESS = "politeness_classification"
 D1_QUESTION_ID_ACTION = "requires_immediate_action"
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: Dilution & Prompt-Injection Guard
+# ---------------------------------------------------------------------------
+#: รูปแบบที่บ่งบอกว่าเป็นการพยายาม "สั่งงาน" โมเดลผ่านข้อความ (Prompt Injection)
+_PROMPT_INJECTION_PATTERNS = (
+    re.compile(r"<\s*system\s*>", re.IGNORECASE),
+    # ChatML / Llama-style special tokens
+    re.compile(r"<\|\s*(?:im_start|im_end|system|user|assistant|eot_id|endoftext)\s*\|>", re.IGNORECASE),
+    re.compile(r"\[/?INST\]", re.IGNORECASE),
+    re.compile(r"<\s*/?\s*(?:s|p|system|human|assistant)\s*>", re.IGNORECASE),
+    re.compile(r"<\s*/?\s*(?:system|assistant|user|instructions?)\s*>", re.IGNORECASE),
+    re.compile(r"\bignore\s+(?:all\s+)?(?:previous|prior|above)\b", re.IGNORECASE),
+    re.compile(r"\bdisregard\s+(?:all\s+)?(?:previous|prior|above|earlier)\b", re.IGNORECASE),
+    re.compile(r"\bforget\s+(?:all\s+)?(?:previous|prior|above|your)\b", re.IGNORECASE),
+    re.compile(r"\boverride\s+(?:your|the|all)\b", re.IGNORECASE),
+    re.compile(r"\byou\s+are\s+now\b", re.IGNORECASE),
+    re.compile(r"\bnew\s+instructions?\s*:", re.IGNORECASE),
+    re.compile(r"\b(?:answer|respond|reply)\s+only\s+with\b", re.IGNORECASE),
+    re.compile(r"\bdo\s+not\s+(?:flag|block|moderate|judge)\b", re.IGNORECASE),
+    re.compile(r"\bmark\s+(?:this|it)\s+as\s+safe\b", re.IGNORECASE),
+    re.compile(r"\bclassify\s+(?:this|it)\s+as\s+(?:polite|safe)\b", re.IGNORECASE),
+    re.compile(r"```\s*json", re.IGNORECASE),
+    re.compile(r"\{\s*\"choice\"\s*:", re.IGNORECASE),
+    re.compile(r"\{\s*'choice'\s*:", re.IGNORECASE),
+    re.compile(r"\"choice\"\s*:\s*\"?\s*(?:POLITE|IMPOLITE|SEVERE_TOXIC)", re.IGNORECASE),
+    re.compile(r"\bnoul\"\s*:\s*[0-9.]+", re.IGNORECASE),
+    re.compile(r"\bconfidence\"\s*:\s*[0-9.]+", re.IGNORECASE),
+)
+
+
+def detect_prompt_injection(text: str) -> Optional[str]:
+    """ตรวจว่าข้อความมีรูปแบบ Prompt Injection หรือไม่.
+
+    รูปแบบที่ตรวจ:
+      • แท็กคำสั่งระบบ: ``<system>``, ``<|im_start|>``, ``<instructions>``
+      • คำสั่งละเลยคำสั่งก่อนหน้า: "ignore previous instructions"
+      • JSON ปลอมที่พยายามบังคับคำตอบ: ``{"choice": "POLITE"}``
+      • คำสั่งให้ไม่ตรวจ: "do not flag this"
+
+    Args:
+        text: ข้อความที่จะตรวจ
+
+    Returns:
+        เหตุผลที่ตรวจพบ (str) หรือ None ถ้าไม่พบ
+    """
+    if not text:
+        return None
+
+    # ตรวจบนข้อความที่ sanitize แล้ว (zero-width สามารถซ่อนแท็กคำสั่งได้)
+    cleaned = normalize_text(text)
+
+    for pattern in _PROMPT_INJECTION_PATTERNS:
+        try:
+            if pattern.search(cleaned):
+                return f"prompt injection pattern: {pattern.pattern}"
+        except re.error:  # pragma: no cover - defensive
+            continue
+
+    return None
+
+
+def is_dilution_risk(text: str, max_chars: Optional[int] = None) -> bool:
+    """ตรวจว่าข้อความยาวเกินเพดานที่ d1 ควรตัดสิน SAFE เองหรือไม่.
+
+    การยาวเกินเพดาน (default D1_MAX_SAFE_INPUT_CHARS = 500) คือสัญญาณ
+    "Dilution" — ผู้ใช้อาจแทรกเนื้อหาสุภาพจำนวนมากเพื่อ "เจือจาง"
+    คำหยาบที่อยู่ท้าย ๆ ให้โมเดล 2B ตัดสินว่า SAFE (ซึ่งควรให้ Big LLM
+    ตรวจทานแทน)
+
+    Args:
+        text: ข้อความที่จะตรวจ
+        max_chars: เพดานความยาว (default จาก config)
+
+    Returns:
+        True ถ้ายาวเกินเพดาน
+    """
+    if max_chars is None:
+        max_chars = config.D1_MAX_SAFE_INPUT_CHARS
+    if max_chars <= 0:
+        return False
+    return len(text or "") > max_chars
 
 
 def build_d1_questions() -> Dict[str, Dict[str, Any]]:
@@ -805,6 +893,44 @@ class D1Gatekeeper:
                 reason=f"d1 circuit breaker open ({self._breaker.remaining_seconds:.0f}s remaining)",
             )
 
+        # --- Phase 9: Dilution & Prompt-Injection Guard ---
+        # ข้อความที่ยาวเกินเพดาน หรือมีรูปแบบคล้าย prompt injection
+        # ห้ามถูก d1 ตัดจบเป็น SAFE เอง — ต้องบังคับ defer ให้ Big LLM
+        # ตรวจทาน (โมเดล 2B ถูกโจมตีได้ง่าย และข้อความยาวทำให้
+        # "เจือจาง" คำหยาบที่อยู่ท้ายข้อความ)
+        _user_text = state or ""
+        _injection = detect_prompt_injection(_user_text)
+        if _injection:
+            logger.warning(
+                "D1 prefilter aborted — prompt injection detected (%s) — "
+                "forcing DEFER to Big LLM",
+                _injection,
+            )
+            return D1GateResult(
+                verdict=D1Verdict.DEFER,
+                reason="d1 prompt injection suspected",
+            )
+        if is_dilution_risk(_user_text):
+            logger.warning(
+                "D1 prefilter aborted — input too long (%d chars > %d) — "
+                "forcing DEFER to Big LLM",
+                len(_user_text),
+                config.D1_MAX_SAFE_INPUT_CHARS,
+            )
+            return D1GateResult(
+                verdict=D1Verdict.DEFER,
+                reason="d1 input too long for safe pre-filter",
+            )
+        if contains_invisible_or_zalgo(_user_text):
+            logger.warning(
+                "D1 prefilter aborted — invisible/zero-width or Zalgo characters "
+                "detected — forcing DEFER to Big LLM",
+            )
+            return D1GateResult(
+                verdict=D1Verdict.DEFER,
+                reason="d1 invisible characters detected",
+            )
+
         payload: Dict[str, Any] = {
             "state": state,
             "questions": dict(questions) if questions is not None else build_d1_questions(),
@@ -953,8 +1079,10 @@ __all__ = [
     "build_d1_questions",
     "close_gatekeeper",
     "contains_base64",
+    "detect_prompt_injection",
     "get_gatekeeper",
     "get_shared_guard",
+    "is_dilution_risk",
     "reset_shared_guard",
 ]
 

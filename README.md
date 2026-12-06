@@ -30,6 +30,7 @@ A production-ready Discord moderation bot built with Python and TypeSafe AI (Jev
 | **NSFL/Gross Moderation (Phase 6)** | NSFL score thresholds trigger tier actions (0.30 → Tier 2 IMPOLITE, 0.50 → Tier 1 SEVERE_TOXIC); enforced in ALL channels including 18+ |
 | **18+ Channel Rule (Phase 6)** | NSFW detection skipped in age-restricted channels; NSFL still enforced; text moderation unchanged |
 | **Vision Fallback (Phase 6)** | Graceful handling of Vision API errors (400/415/422/timeout); falls back to text-only moderation |
+| **Red-Team Hardening (Phase 9)** | Forwarded messages & polls are scanned; delayed text edits are always re-moderated; pixel bombs are rejected before decode; transparent images are composited on Discord's `#313338`; extension spoofing is caught via magic bytes; zero-width/homoglyph/Zalgo text is normalized; SSRF blocks IPv4-mapped IPv6 & CGNAT; the D1 pre-gatekeeper can no longer close an adversarial case on its own |
 
 ---
 
@@ -85,6 +86,11 @@ Edit `.env` with your values:
 ```env
 # Discord Bot Token (from Discord Developer Portal)
 DISCORD_TOKEN=your_discord_bot_token_here
+
+# --- Phase 9: Red-Team Adversarial Hardening (optional, sensible defaults) ---
+# MAX_IMAGE_PIXELS=25000000        # Pixel-bomb guard (reject before .convert())
+# MAX_COMBINING_MARKS=3             # Zalgo depth cap
+# D1_MAX_SAFE_INPUT_CHARS=500       # Above this, D1 may not return SAFE on its own
 
 # TypeSafe AI API Key (fallback if CUSTOM_API_KEY is not set)
 TYPESAFE_API_KEY=your_typesafe_api_key_here
@@ -577,6 +583,8 @@ Tests cover:
 - **Phase 6 NSFL Tier Decisions**: NSFL score thresholds trigger correct tier actions (0.30 → Tier 2 IMPOLITE, 0.50 → Tier 1 SEVERE_TOXIC)
 - **Phase 6 18+ Channel Rule**: NSFW detection skipped in age-restricted channels, NSFL still enforced
 - **Phase 6 Vision Fallback**: Graceful handling of Vision API errors (400/415/422/timeout) with text-only retry
+- **Phase 8.2 D1 Concurrency + RPM Guard**: Semaphore(2) + sliding-window RPM cap keep the Space from returning HTTP 429
+- **Phase 9 Adversarial Edge Cases**: forwarded messages, polls, delayed text edits, pixel bombs, alpha camouflage, extension spoofing, zero-width/homoglyph/Zalgo text, IPv4-mapped IPv6 SSRF, and D1 prompt injection
 
 ### Phase 6: NSFL/Gross Moderation + Vision Fallback
 
@@ -693,6 +701,69 @@ D1_MAX_RPM=28                   # Max requests per 60s from the bot (upstream al
 > **> 0.99**. Using `confidence` alone let real violations fall through to DEFER
 > (an expensive Big LLM call). The violation zone therefore accepts
 > `confidence >= 0.80` **or** `toxic_prob = P(IMPOLITE) + P(SEVERE_TOXIC) >= 0.88`.
+
+---
+
+### Phase 9: Red-Team Adversarial Hardening
+
+A dedicated red-team pass audited the whole project for unusual-but-real
+attack surfaces and closed every gap that was found. The full regression
+suite lives in `tests/test_adversarial_edge_cases.py`.
+
+**Discord special features.** Forwarded messages and polls are *user-authored
+text* that previously escaped moderation entirely:
+
+| Feature | Before | Now |
+| :--- | :--- | :--- |
+| Forwarded messages (`message.message_snapshots`) | The outer message is empty — the real text, attachments, embeds and stickers live inside the snapshot and were **never scanned**. | Snapshot content, media, embeds and sticker names are extracted, scanned, and included in the LLM prompt. |
+| Discord polls (`message.poll`) | The poll question and every answer option were **never read**. | Question + all answers are scanned for politeness, URL-guard violations, and injected into the prompt. |
+| Safe pre-filter | Could skip a message whose real payload hid in a snapshot or poll. | The pre-filter **never** skips a message that carries a snapshot or a poll. |
+
+**Delayed text edits.** `on_message_edit` previously de-duplicated on
+`message.id` alone, so a message that had already been seen by `on_message`
+was skipped **forever** — meaning a polite message edited into something
+abusive ten minutes later was never re-checked. The de-duplication now keys
+on a fingerprint of the *scanned state* (content + embeds), so a genuine
+content change is always re-moderated, while a true duplicate is still
+skipped.
+
+**Resource exhaustion & image stealth.**
+
+| Attack | Mitigation |
+| :--- | :--- |
+| Pixel bomb (decompression bomb) | Images above `MAX_IMAGE_PIXELS` (default 25,000,000) are rejected **before** `.convert()` — Pillow's own limits (89M/178M pixels) are far too permissive for a 1–2 GB container. `Image.DecompressionBombError` is caught safely. |
+| Alpha-channel camouflage | Transparent images are composited onto Discord's real dark-theme background `#313338` = `(49, 51, 56)` instead of pure black, so black text and line art that a human can read are still legible to OCR/Vision. |
+| Extension spoofing | Attachments are validated by **magic bytes** (PNG, JPEG, GIF, RIFF/WEBP, MP4 `ftyp`, EBML/WEBM) *and* cross-checked against `content_type`, so a PNG renamed to `.txt`/`.bin` cannot slip past media scanning. |
+
+**Unicode evasion.** A shared sanitizer (`unicode_sanitizer.py`) strips
+zero-width characters (`U+200B`–`U+200D`, `U+2060`, `U+FEFF`, `U+00AD`),
+bidi/RTL overrides (`U+202A`–`U+202E`), applies `NFKC` normalization, and
+caps stacked combining marks (Zalgo) at `MAX_COMBINING_MARKS` (default 3).
+Hostnames are additionally compared in a *confusable-folded* form, so
+`disсord.gg` (Cyrillic `с`) matches `discord.gg`. It runs before the URL
+Guard, the Safe Pre-filter, the Anti-Flood duplicate hash, the Nickname
+Guard, and the D1 pre-gatekeeper.
+
+**SSRF.** The IP check now uses `ipaddress.ip_address()` with `not
+ip.is_global`, plus an explicit `ip.ipv4_mapped` check. Previously the
+hand-maintained range list let through `::ffff:127.0.0.1`,
+`::ffff:169.254.169.254` (cloud metadata), `100.64.0.0/10` (CGNAT),
+`0.0.0.0`, and documentation ranges.
+
+**D1 dilution & prompt injection.** The 2B System-1 model must never be
+allowed to close a case by itself on adversarial input. Messages longer than
+`D1_MAX_SAFE_INPUT_CHARS` (default 500), or containing prompt-injection
+patterns (`<system>`, `ignore previous instructions`, ChatML tokens,
+`{"choice": "POLITE"}`, …), or containing invisible characters, are forced
+to `defer` and handed to the Big LLM — without any HTTP call to the Space.
+
+**New environment variables:**
+
+```env
+MAX_IMAGE_PIXELS=25000000         # Pixel-bomb guard (reject before .convert())
+MAX_COMBINING_MARKS=3              # Zalgo depth cap
+D1_MAX_SAFE_INPUT_CHARS=500        # Above this, D1 may not return SAFE on its own
+```
 
 ---
 
