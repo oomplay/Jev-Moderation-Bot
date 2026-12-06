@@ -1292,9 +1292,21 @@ class MessageModerator:
             if d1_usable:
                 try:
                     gatekeeper = await get_gatekeeper()
+                    # Phase 9: ส่ง "เนื้อหาผู้ใช้" แยกจาก state_summary เพื่อให้
+                    # dilution/prompt-injection guard วัดความยาวและตรวจรูปแบบ
+                    # บนข้อความที่ผู้ใช้เขียนจริง (state_summary มี boilerplate ~171
+                    # ตัวอักษรปะปนอยู่ ทำให้เพดาน 500 เพี้ยนเป็น ~330)
+                    _raw_user_content = "\n".join(
+                        part for part in (
+                            (message.content or "").strip(),
+                            (_extract_snapshot_text(message) or ""),
+                            (_extract_poll_text(message) or ""),
+                        ) if part
+                    )
                     d1_result = await gatekeeper.check(
                         state=state_summary,
                         images=d1_images or None,
+                        user_content=_raw_user_content,
                     )
                 except Exception as exc:
                     # ด่านคัดกรองล่ม → ส่งต่อให้ AI ตัวใหญ่ตัดสิน (fail-open)

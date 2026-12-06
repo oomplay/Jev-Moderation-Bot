@@ -249,22 +249,124 @@ def hostname_variants(host: str) -> Set[str]:
     return variants
 
 
+def _unicode_block(char: str) -> int:
+    """Unicode block ของอักขระ (ใช้ block index จาก ord)"""
+    cp = ord(char)
+    if cp < 0x80:
+        return 0  # Basic Latin
+    if cp < 0x100:
+        return 1  # Latin-1 Supplement
+    if cp < 0x180:
+        return 2  # Latin Extended-A / B
+    if cp < 0x250:
+        return 3  # IPA / Spacing Modifier Letters
+    if cp < 0x300:
+        return 4  # Combining Diacritical Marks
+    if cp < 0x370:
+        return 5  # Greek / Coptic
+    if cp < 0x530:
+        return 6  # Cyrillic
+    if cp < 0x600:
+        return 7  # Hebrew
+    if cp < 0x700:
+        return 8  # Arabic
+    if cp < 0x900:
+        return 9  # Devanagari (+ other Indic starts here)
+    if cp < 0xE00:
+        return 10  # Indic / SE Asian
+    if cp < 0x1000:
+        return 11  # Myanmar
+    if cp < 0x1100:
+        return 12  # Georgian
+    if cp < 0x1200:
+        return 13  # Ethiopic
+    if cp < 0x1400:
+        return 14  # Cherokee
+    if cp < 0x1780:
+        return 15  # Khmer
+    if cp < 0x1800:
+        return 16  # Mongolian
+    if cp < 0x2000:
+        return 17  # Latin Extended Additional / Greek Extended
+    if cp < 0x2100:
+        return 18  # General Punctuation / Superscripts
+    if cp < 0x2200:
+        return 19  # Mathematical / Arrows
+    if cp < 0x3000:
+        return 20  # CJK / Kana / Hangul
+    if cp < 0xE000:
+        return 21  # CJK Ext / Thai / Lao / etc (varies below)
+    if cp < 0x10000:
+        return 22  # Private Use / CJK Compat
+    return 23  # Supplementary planes
+
+
+def _is_native_mark(base_char: str, mark: str) -> bool:
+    """True ถ้า combining mark นี้ "เป็นเจ้าของ" ภาษาของอักษรฐาน
+
+    วรรณยุกต์ที่ถูกต้องของภาษาหนึ่ง ๆ จะอยู่ใน **Unicode block เดียวกับ**
+    ตัวอักษรฐาน เช่น:
+      • ภาษาไทย: base ``ส`` (U+0E2A) + mark ``ั`` (U+0E31) → block เดียวกัน → เก็บไว้
+      • ภาษาอาหรับ/เฮบรู: base + mark → block เดียวกัน → เก็บไว้
+      • Zalgo บนตัวอักษรไทย: base ไทย + mark จาก block Combining Diacritical
+        Marks (U+0300–U+036F) → ต่าง block → ตัดทิ้ง
+
+    ตัวอักษรละตินที่ถูกโจมตีด้วย Zalgo: base ``a`` (Basic Latin) + mark
+    ``U+0301`` (Combining Diacritical Marks) → ต่าง block → ตัดทิ้ง
+    """
+    if not base_char or not mark:
+        return False
+    return _unicode_block(base_char) == _unicode_block(mark)
+
+
 def strip_all_combining_marks(text: str) -> str:
-    """ตัด combining marks ออกทั้งหมด (ไม่ใช่แค่จำกัดจำนวนชั้น).
+    """ตัด combining marks ที่ "ไม่ใช่ของภาษานั้น" ออก
 
     ใช้เฉพาะกับ **Duplicate Hash** ของ Anti-Flood — เพราะข้อความที่
-    ต่างกันแค่ "สระ/วรรณยุกต์" ถือว่าเป็นข้อความเดียวกันเชิงความหมาย
-    ผู้ใช้จึงไม่สามารถหลบ FLOOD_MAX_DUPLICATES ด้วยการแก้ทีละอักขระ
+    แทรก zero-width หรือซ้อนวรรณยุกต์แบบ Zalgo ต้องได้คีย์เดียวกับ
+    ข้อความปกติ ไม่เช่นนั้นผู้ใช้สามารถส่งข้อความซ้ำโดยแทรกอักขระ
+    เพื่อหลบ FLOOD_MAX_DUPLICATES
+
+    **สำคัญ:** วรรณยุกต์ที่เป็นเจ้าของภาษา (เช่น สระและวรรณยุกต์ไทย)
+    ต้องถูก **เก็บไว้** ไม่เช่นนั้นข้อความไทยคนละความจะชนกัน
+    (เช่น "สวัสดี" กับ "สวสดี") แล้วผู้ใช้ที่ไม่ได้ทำผิดจะถูก
+    ระบบ anti-flood ทำผิดไปด้วย
 
     Args:
         text: ข้อความ
 
     Returns:
-        ข้อความที่ไม่มี combining marks
+        ข้อความที่ตัดเฉพาะ combining mark ที่ไม่ใช่ของภาษาฐานแล้ว
     """
     if not text:
         return ""
-    return "".join(ch for ch in text if not _is_combining(ch))
+
+    # ต้องแตกอักขระออกเป็น "base + combining marks" ก่อน
+    # เพราะ NFKC (ที่เรียกก่อนหน้านี้) จะ *รวม* base+mark ให้เป็น
+    # อักขระ precomposed ตัวเดียว (เช่น a + ◌́ -> á) ซึ่งไม่ใช่ combining
+    # mark อีกต่อไป -> Zalgo ที่ใช้ base ละตินจะหลุดการตัด
+    try:
+        decomposed = unicodedata.normalize("NFD", text)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        decomposed = text
+
+    out: List[str] = []
+    last_base = ""
+    for ch in decomposed:
+        if _is_combining(ch):
+            if _is_native_mark(last_base, ch):
+                out.append(ch)  # เก็บวรรณยุกต์ที่เป็นเจ้าของภาษาไว้
+            # else: Zalgo-style mark → ตัดทิ้ง
+            continue
+        out.append(ch)
+        last_base = ch
+
+    # รวมกลับเป็นรูปแบบปกติ (NFC) เพื่อให้คีย์ของข้อความเดียวกัน
+    # ที่เขียนคนละแบบ (precomposed vs decomposed) ได้คีย์เดียวกัน
+    try:
+        return unicodedata.normalize("NFC", "".join(out))
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return "".join(out)
 
 
 def normalized_hash_key(content: str) -> str:

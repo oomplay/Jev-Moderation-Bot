@@ -2181,6 +2181,20 @@ def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if not ip.is_global:
         return False
 
+    # --- Multicast / Reserved / Loopback / Link-local / Unspecified ---
+    # is_global ของ Python ไม่ครอบคลุมช่วง multicast (224.0.0.0/4,
+    # ff00::/8) จึงต้องตรวจเพิ่ม — multicast ไม่ใช่ปลายทาง HTTP ที่ยิงได้
+    if getattr(ip, "is_multicast", False):
+        return False
+    if getattr(ip, "is_reserved", False):
+        return False
+    if getattr(ip, "is_loopback", False):
+        return False
+    if getattr(ip, "is_link_local", False):
+        return False
+    if getattr(ip, "is_unspecified", False):
+        return False
+
     # --- ชั้นเสริม: รายการช่วงแบบ explicit (กัน edge case ของ is_global) ---
     for net in _PRIVATE_IP_RANGES:
         try:

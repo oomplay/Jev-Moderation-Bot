@@ -1065,6 +1065,32 @@ class TestUnicodeSanitizer:
         spoofed = normalized_hash_key("hello\u200b\u200b world")
         assert plain == spoofed
 
+    def test_thai_words_do_not_collide_in_duplicate_hash(self):
+        """ข้อความไทยคนละความต้องไม่ชนกัน (กัน false-positive anti-flood)
+
+        วรรณยุกต์ไทยเป็น "เจ้าของภาษา" — ถ้าตัดทิ้งทั้งหมด "สวัสดี" กับ
+        "สวสดี" จะกลายเป็นข้อความเดียวกัน แล้วผู้ใช้ที่ไม่ได้ทำผิด
+        จะถูกระบบ anti-flood ทำผิดไปด้วย
+        """
+        pairs = [
+            ("สวัสดี", "สวสดี"),
+            ("ห้าม", "หาม"),
+            ("ขอบคุณ", "ขบคุณ"),
+            ("ที่", "ที"),
+        ]
+        for a, b in pairs:
+            assert normalized_hash_key(a) != normalized_hash_key(b), (a, b)
+
+    def test_zalgo_on_latin_base_collides_in_duplicate_hash(self):
+        """Zalgo ที่ใช้ตัวอักษรฐานละตินต้องชนกับข้อความปกติ
+
+        ต้องทำงานได้แม้ NFKC จะรวม base+mark ให้เป็นอักขระ precomposed
+        (a + ◌́ -> á) ซึ่งไม่ใช่ combining mark อีกต่อไป
+        """
+        assert normalized_hash_key("flood") == normalized_hash_key("fl\u0301ood")
+        assert normalized_hash_key("flood") == normalized_hash_key("fl\u0308ood")
+        assert normalized_hash_key("a") == normalized_hash_key("a" + "\u0301" * 10)
+
     def test_normalized_hash_key_strips_zalgo_duplicates(self):
         """Duplicate Hash ต้องไม่ถูกหลบด้วย Zalgo"""
         plain = normalized_hash_key("hello")
@@ -1251,6 +1277,30 @@ class TestSsrfIpValidation:
         for addr in ("8.8.8.8", "1.1.1.1", "2001:4860:4860::8888"):
             assert _is_public_ip(ipaddress.ip_address(addr)) is True, addr
 
+    def test_multicast_addresses_are_blocked(self):
+        """ช่วง multicast ต้องถูกบล็อก (is_global ของ Python ไม่ครอบคลุม)
+
+        224.0.0.0/4 (IPv4) และ ff00::/8 (IPv6) ไม่ใช่ปลายทาง HTTP ที่ยิงได้
+        และ Python รายงาน is_global=True สำหรับช่วงเหล่านี้
+        """
+        import ipaddress
+
+        for addr in (
+            "224.0.0.1",
+            "239.255.255.250",
+            "233.252.0.1",
+            "ff02::1",
+            "ff02::2",
+        ):
+            assert _is_public_ip(ipaddress.ip_address(addr)) is False, addr
+
+    def test_reserved_and_unspecified_are_blocked(self):
+        """reserved / unspecified ต้องถูกบล็อก"""
+        import ipaddress
+
+        for addr in ("240.0.0.1", "255.255.255.255", "0.0.0.0", "::"):
+            assert _is_public_ip(ipaddress.ip_address(addr)) is False, addr
+
     @pytest.mark.asyncio
     async def test_ssrf_validator_blocks_ipv4_mapped_metadata(self):
         """_validate_url_no_ssrf ต้องบล็อก URL ที่ใช้ IPv4-mapped IPv6"""
@@ -1421,6 +1471,82 @@ class TestD1InjectionGuard:
 
         assert result.verdict == D1Verdict.DEFER
         assert len(transport.requests) == 0
+
+    @pytest.mark.asyncio
+    async def test_user_content_parameter_measures_user_text_only(self):
+        """user_content ต้องถูกใช้วัดความยาว (ไม่ใช่ state_summary ที่มี boilerplate)
+
+        ถ้าใช้ state_summary ซึ่งมี header ~171 ตัวอักษร เพดาน 500 จะกลาย
+        เป็น ~330 ตัวอักษรของข้อความผู้ใช้จริง
+        """
+        transport = _D1RecordingTransport(httpx.Response(200, json=_d1_safe_answers()))
+        gate = self._gatekeeper(transport)
+
+        # state_summary ยาวมาก (มี boilerplate) แต่ข้อความผู้ใช้สั้น
+        long_state = "=== CONTEXT ===\n" + ("x" * 800)
+        user_text = "hello there"
+
+        result = await gate.check(state=long_state, user_content=user_text)
+
+        assert len(transport.requests) == 1, "must not defer on boilerplate length"
+        assert result.verdict == D1Verdict.SAFE
+
+    @pytest.mark.asyncio
+    async def test_user_content_over_limit_still_defers(self):
+        """ข้อความผู้ใช้ที่ยาวเกินเพดานต้อง defer แม้ state จะสั้น"""
+        transport = _D1RecordingTransport(httpx.Response(200, json=_d1_safe_answers()))
+        gate = self._gatekeeper(transport)
+
+        result = await gate.check(
+            state="short state",
+            user_content="x" * (config.D1_MAX_SAFE_INPUT_CHARS + 1),
+        )
+
+        assert result.verdict == D1Verdict.DEFER
+        assert len(transport.requests) == 0
+
+    @pytest.mark.asyncio
+    async def test_moderator_passes_user_content_to_d1(self):
+        """moderator ต้องส่ง user_content (เนื้อหาผู้ใช้) ให้ด่าน d1
+
+        ถ้าไม่ส่ง ด่าน d1 จะวัดความยาวจาก state_summary ที่มี boilerplate
+        ปะปนอยู่ ~171 ตัวอักษร → เพดาน 500 เพี้ยนกลายเป็น ~330
+        """
+        from database import GuildSettings
+        from d1_gatekeeper import D1GateResult
+
+        captured: Dict[str, Any] = {}
+
+        async def _fake_check(**kwargs):
+            captured.update(kwargs)
+            return D1GateResult(verdict=D1Verdict.DEFER, reason="test defer")
+
+        gatekeeper = MagicMock()
+        gatekeeper.check = _fake_check
+        gatekeeper.guard = MagicMock()
+
+        client = AsyncMock()
+        client.model = "gpt-4o-mini"
+        client.evaluate = AsyncMock(return_value=_mock_typesafe_response("POLITE", 0.95, 0.02))
+
+        bot = MessageModerator(client=client)
+        bot.db = _mock_db()
+
+        user_text = "A" * 400
+        message = _make_message(content=user_text)
+
+        with patch("moderator.get_gatekeeper", new_callable=AsyncMock) as mock_get_gk:
+            mock_get_gk.return_value = gatekeeper
+            with patch(
+                "moderator.extract_media_from_message", new_callable=AsyncMock, return_value=[]
+            ):
+                await bot.evaluate_message(message, GuildSettings(guild_id=100))
+
+        assert "user_content" in captured, "moderator must pass user_content to D1"
+        assert captured["user_content"] == user_text
+        # state_summary ยาวกว่าเพดาน แต่ user_content ไม่เกิน → ต้องไม่โดนเด้ง
+        assert len(captured["state"]) > config.D1_MAX_SAFE_INPUT_CHARS
+        assert len(captured["user_content"]) <= config.D1_MAX_SAFE_INPUT_CHARS
 
     @pytest.mark.asyncio
     async def test_normal_short_message_still_works(self):

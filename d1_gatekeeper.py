@@ -869,6 +869,7 @@ class D1Gatekeeper:
         state: str,
         images: Optional[Sequence[Tuple[str, bytes, str]]] = None,
         questions: Optional[Mapping[str, Any]] = None,
+        user_content: Optional[str] = None,
     ) -> D1GateResult:
         """ส่งข้อความผ่านด่าน System-1 แล้วคืนคำตัดสิน
 
@@ -877,6 +878,9 @@ class D1Gatekeeper:
             images: รายการ (filename, bytes, mime) — ส่งแบบ multipart ไบนารี
                     ถ้าเว้นว่างจะส่งแบบ JSON ข้อความล้วน
             questions: ชุดคำถาม (ค่าเริ่มต้น = build_d1_questions())
+            user_content: เนื้อหาที่ผู้ใช้เขียนเอง (ไม่รวม boilerplate
+                    ของ state_summary) — ใช้วัดความยาว/ตรวจ prompt injection
+                    ให้แม่นยำ ถ้าไม่ระบุจะใช้ ``state`` แทน
 
         Returns:
             D1GateResult — verdict เป็น SAFE / PUNISH / DEFER
@@ -898,7 +902,7 @@ class D1Gatekeeper:
         # ห้ามถูก d1 ตัดจบเป็น SAFE เอง — ต้องบังคับ defer ให้ Big LLM
         # ตรวจทาน (โมเดล 2B ถูกโจมตีได้ง่าย และข้อความยาวทำให้
         # "เจือจาง" คำหยาบที่อยู่ท้ายข้อความ)
-        _user_text = state or ""
+        _user_text = user_content if user_content is not None else (state or "")
         _injection = detect_prompt_injection(_user_text)
         if _injection:
             logger.warning(
