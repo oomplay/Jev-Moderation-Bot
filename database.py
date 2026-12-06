@@ -636,7 +636,7 @@ class Database:
     async def pardon_offense_by_case(
         self, case_id: int, moderator_id: int, notes: str = ""
     ) -> bool:
-        """Pardons the latest ACTIVE offense for the appeal's user in the guild.
+        """Pardons the offense associated with the given appeal case.
 
         Used when an appeal is approved — marks the offense as PARDONED and
         records it into moderation_feedback as FALSE_FLAG.
@@ -652,10 +652,11 @@ class Database:
                 SELECT id, guild_id, user_id, message_content, state_summary,
                        classification, confidence, noul, status
                 FROM user_offenses
-                WHERE guild_id = ? AND user_id = ? AND status = 'ACTIVE'
-                ORDER BY id DESC LIMIT 1;
+                WHERE id = (
+                    SELECT offense_id FROM appeal_cases WHERE id = ?
+                ) AND status = 'ACTIVE';
                 """,
-                (appeal["guild_id"], appeal["user_id"]),
+                (case_id,),
             )
             offense = await cursor.fetchone()
             if not offense:
