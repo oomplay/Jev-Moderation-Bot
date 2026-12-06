@@ -215,6 +215,16 @@ D1_CIRCUIT_BREAKER_THRESHOLD: int = int(os.environ.get("D1_CIRCUIT_BREAKER_THRES
 # ขนาดไฟล์ภาพสูงสุด (bytes) ที่ยอมให้ส่งแบบ multipart ไปยัง d1-Omni-2B
 D1_MAX_UPLOAD_BYTES: int = int(os.environ.get("D1_MAX_UPLOAD_BYTES", str(15 * 1024 * 1024)))
 
+# --- Phase 8.2: Local Concurrency + RPM Guard (กัน HTTP 429 จาก Space) ---
+# Space ของ d1-Omni-2B จำกัด: max 2 concurrent requests และ 30 req/min/IP
+# ค่าต่อไปนี้คือ "เพดานฝั่งบอท" ที่เข้มกว่าเพดานปลายทางเสมอ
+# จำนวนคำขอที่ยิงเข้า D1 ได้พร้อมกันสูงสุด (asyncio.Semaphore)
+D1_MAX_CONCURRENCY: int = int(os.environ.get("D1_MAX_CONCURRENCY", "2"))
+# เวลารอเข้าคิว Semaphore สูงสุดเป็นวินาที ก่อนสลับส่งต่อให้ Big LLM
+D1_QUEUE_TIMEOUT: float = float(os.environ.get("D1_QUEUE_TIMEOUT", "1.5"))
+# จำกัดจำนวนยิงสูงสุดต่อ 60 วินาทีในฝั่งบอท (เผื่อระยะปลอดภัยจากเพดาน 30 req/min)
+D1_MAX_RPM: int = int(os.environ.get("D1_MAX_RPM", "28"))
+
 # ---------------------------------------------------------------------------
 # Appeal System — ระบบยื่นอุทธรณ์โทษผ่าน DM
 # ---------------------------------------------------------------------------

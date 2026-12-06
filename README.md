@@ -661,7 +661,31 @@ D1_EMERGENCY_FALLBACK_NOUL_MIN=0.75  # Emergency fallback noul threshold
 
 D1_CIRCUIT_BREAKER_SECONDS=60.0 # Pause D1 calls after repeated failures
 D1_CIRCUIT_BREAKER_THRESHOLD=2  # Consecutive failures before the breaker opens
+
+# Phase 8.2 — Local Concurrency + RPM Guard (กัน HTTP 429 จาก Space)
+D1_MAX_CONCURRENCY=2            # Max concurrent requests sent to D1 (asyncio.Semaphore)
+D1_QUEUE_TIMEOUT=1.5            # Max seconds to wait in the D1 queue before deferring
+D1_MAX_RPM=28                   # Max requests per 60s from the bot (upstream allows 30/min/IP)
 ```
+
+> **Phase 8.2 — Local concurrency + rate-limit guard.** The Space accepts at
+> most **2 concurrent requests** and **30 req/min per IP**. The bot therefore
+> enforces stricter local limits before touching the network:
+>
+> | Guard | Behaviour when the limit is hit |
+> | :--- | :--- |
+> | `D1_MAX_CONCURRENCY` (2) | `asyncio.Semaphore` caps how many requests reach D1 at once. A request that waits longer than `D1_QUEUE_TIMEOUT` in the queue is **deferred immediately** (`reason="d1 concurrency queue full"`) — the user is not blocked. |
+> | `D1_MAX_RPM` (28) | A 60-second sliding window (`collections.deque` of `time.monotonic()` timestamps). Once the quota is used up, the next request is **deferred without any HTTP call** (`reason="d1 local rpm cap reached"`). |
+>
+> Neither local guard opens the **Circuit Breaker cooldown**. The 60-second
+> cooldown is reserved strictly for *real* upstream failures — network
+> timeouts, HTTP 5xx, and HTTP 429 coming back from the Space itself. Both
+> guards simply hand the message to the Big LLM, exactly as before.
+>
+> The semaphore is bound to the running event loop and is transparently
+> recreated if the loop changes (e.g. between pytest tests), so it can never
+> raise `RuntimeError: ... bound to a different event loop`. The slot is
+> always returned in a `finally:` block, so the semaphore cannot leak.
 
 > **Why `toxic_prob`?** The model splits its probability mass between `IMPOLITE`
 > and `SEVERE_TOXIC` roughly 50/50 for genuinely rude text, so `confidence` alone

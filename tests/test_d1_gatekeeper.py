@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import struct
+import time
 import zlib
 from typing import Any, Dict, List, Optional
 from unittest.mock import patch
@@ -26,6 +28,7 @@ from d1_gatekeeper import (
     D1Verdict,
     build_d1_questions,
     contains_base64,
+    get_shared_guard,
 )
 from typesafe import build_response_from_d1
 
@@ -717,3 +720,329 @@ class TestModeratorIntegration:
         assert b";base64," not in data
 
         assert contains_base64(_png_bytes()) is False
+
+
+# ---------------------------------------------------------------------------
+# 9. Phase 8.2 — Concurrency Semaphore + Sliding-Window RPM Guard
+# ---------------------------------------------------------------------------
+class _SlowTransport(httpx.AsyncBaseTransport):
+    """Transport ที่หน่วงเวลาก่อนตอบกลับ (ใช้ทดสอบการจำกัดพร้อมกัน)"""
+
+    def __init__(self, delay: float = 0.3) -> None:
+        self.delay = delay
+        self.requests: List[httpx.Request] = []
+        self.concurrent = 0
+        self.max_concurrent = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        self.requests.append(request)
+        self.concurrent += 1
+        self.max_concurrent = max(self.max_concurrent, self.concurrent)
+        try:
+            await asyncio.sleep(self.delay)
+            return httpx.Response(200, json=_answers())
+        finally:
+            self.concurrent -= 1
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _ExplodingTransport(httpx.AsyncBaseTransport):
+    """Transport ที่โยน Exception กลางคัน (ทดสอบว่า semaphore.release() คืนสล็อตครบ)"""
+
+    def __init__(self) -> None:
+        self.requests: List[httpx.Request] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        await request.aread()
+        self.requests.append(request)
+        raise RuntimeError("simulated mid-flight explosion")
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _BreakerFailureCounter:
+    """ตัวนับจำนวนครั้งที่ Circuit Breaker ถูกสั่งให้เปิดวงจร"""
+
+    def __init__(self) -> None:
+        self.count = 0
+
+    def __call__(self) -> None:
+        self.count += 1
+
+
+def _count_breaker_failures(gatekeeper: D1Gatekeeper) -> _BreakerFailureCounter:
+    """ดักการเรียก ``record_failure()`` ของ Circuit Breaker เพื่อนับจำนวนครั้ง
+
+    ใช้ยืนยันว่าเหตุการณ์ "ฝั่งบอทเอง" (คิวเต็ม / ชนเพดาน RPM)
+    **ไม่เปิด Circuit Breaker Cooldown** ไว้เฉพาะความล้มเหลวจริงจากปลายทาง
+    """
+    counter = _BreakerFailureCounter()
+    original = gatekeeper._breaker.record_failure
+
+    def _spy() -> None:
+        counter()
+        original()
+
+    gatekeeper._breaker.record_failure = _spy  # type: ignore[method-assign]
+    return counter
+
+
+class TestConcurrencyAndRpmGuard:
+    """Phase 8.2 — กัน HTTP 429 จาก Space (2 concurrent / 30 req-min/IP)"""
+
+    @pytest.mark.asyncio
+    async def test_two_concurrent_requests_both_succeed(self):
+        """(ก) ยิงพร้อมกัน 2 คำขอ → เข้า D1 พร้อมกันและสำเร็จทั้งคู่"""
+        gatekeeper = D1Gatekeeper(
+            base_url="https://example.invalid",
+            endpoint="/v1/decide",
+            timeout=4.0,
+            max_concurrency=2,
+            queue_timeout=1.5,
+            max_rpm=28,
+        )
+        transport = _SlowTransport(delay=0.2)
+        gatekeeper._client = httpx.AsyncClient(transport=transport)
+
+        results = await asyncio.gather(
+            gatekeeper.check("hello one"),
+            gatekeeper.check("hello two"),
+        )
+
+        # ทั้งคู่ต้องสำเร็จ (ไม่ defer)
+        assert all(r.verdict == D1Verdict.SAFE for r in results)
+        assert all(r.should_skip_big_llm is True for r in results)
+
+        # ต้องยิงจริง 2 request และเข้า D1 พร้อมกันจริง
+        assert len(transport.requests) == 2
+        assert transport.max_concurrent == 2
+
+        # และต้องคืนสล็อตครบ (ไม่มี Semaphore leak)
+        assert gatekeeper.guard.in_flight == 0
+        assert gatekeeper.guard.slots_available() == 2
+
+    @pytest.mark.asyncio
+    async def test_queue_overflow_defers_without_cooldown(self):
+        """(ข) ยิงพร้อมกัน 4 คำขอ + queue timeout -> 2 เข้า D1, 2 ได้ defer ทันที
+        โดยไม่เปิด Circuit Breaker Cooldown และไม่มี Semaphore รั่ว"""
+        gatekeeper = D1Gatekeeper(
+            base_url="https://example.invalid",
+            endpoint="/v1/decide",
+            timeout=4.0,
+            circuit_threshold=1,
+            circuit_cooldown_seconds=60.0,
+            max_concurrency=2,
+            queue_timeout=0.05,
+            max_rpm=28,
+        )
+        transport = _SlowTransport(delay=0.3)
+        gatekeeper._client = httpx.AsyncClient(transport=transport)
+
+        # นับจำนวนครั้งที่ Circuit Breaker ถูกสั่งให้เปิด (ต้องเป็น 0)
+        breaker_failures = _count_breaker_failures(gatekeeper)
+
+        results = await asyncio.gather(
+            gatekeeper.check("req 1"),
+            gatekeeper.check("req 2"),
+            gatekeeper.check("req 3"),
+            gatekeeper.check("req 4"),
+        )
+
+        verdicts = [r.verdict for r in results]
+        reasons = [r.reason for r in results]
+
+        # 2 คำขอแรกเข้า D1 สำเร็จ, อีก 2 คำขอได้ defer เพราะคิวเต็ม
+        assert verdicts.count(D1Verdict.SAFE) == 2
+        assert verdicts.count(D1Verdict.DEFER) == 2
+        assert sum(1 for r in reasons if r == "d1 concurrency queue full") == 2
+
+        # ทุกคำขอที่ defer ต้องส่งต่อให้ Big LLM (ไม่ใช่ตัดสินเอง)
+        for r in results:
+            if r.verdict == D1Verdict.DEFER:
+                assert r.should_skip_big_llm is False
+
+        # ห้ามเปิด Circuit Breaker Cooldown 60 วินาทีจากเหตุการณ์คิวเต็ม
+        assert breaker_failures.count == 0
+        assert gatekeeper._breaker.is_open is False
+        assert gatekeeper._breaker.remaining_seconds == 0.0
+
+        # ไม่มี Semaphore รั่ว - ทุกสล็อตต้องคืนกลับมา
+        assert gatekeeper.guard.in_flight == 0
+        assert gatekeeper.guard.slots_available() == 2
+        assert gatekeeper.guard.acquired_total == gatekeeper.guard.released_total
+
+        # หลังจากนั้นยิงคำขอใหม่ต้องเข้า D1 ได้ตามปกติ (คิวไม่ค้าง)
+        after = await gatekeeper.check("req 5")
+        assert after.verdict == D1Verdict.SAFE
+        assert after.reason != "d1 concurrency queue full"
+
+    @pytest.mark.asyncio
+    async def test_rpm_cap_defers_without_http_call(self):
+        """(ค) Sliding-window RPM cap -> defer ทันที ไม่ยิง HTTP และไม่ติด Cooldown"""
+        gatekeeper = D1Gatekeeper(
+            base_url="https://example.invalid",
+            endpoint="/v1/decide",
+            timeout=4.0,
+            circuit_threshold=1,
+            circuit_cooldown_seconds=60.0,
+            max_concurrency=2,
+            queue_timeout=1.5,
+            max_rpm=3,
+        )
+        transport = _RecordingTransport()
+        gatekeeper._client = httpx.AsyncClient(transport=transport)
+
+        # นับจำนวนครั้งที่ Circuit Breaker ถูกสั่งให้เปิด (ต้องเป็น 0)
+        breaker_failures = _count_breaker_failures(gatekeeper)
+
+        # ใช้โควตา RPM ครบ 3 ครั้ง
+        for i in range(3):
+            result = await gatekeeper.check(f"hello {i}")
+            assert result.verdict == D1Verdict.SAFE
+
+        assert len(transport.requests) == 3
+        assert gatekeeper.guard.rpm_count() == 3
+
+        # คำขอถัดไปต้องถูกปฏิเสธทันทีโดยไม่ยิงออกเน็ต
+        capped = await gatekeeper.check("one too many")
+
+        assert capped.verdict == D1Verdict.DEFER
+        assert capped.reason == "d1 local rpm cap reached"
+        assert capped.should_skip_big_llm is False
+
+        # ไม่มี request เพิ่ม - ไม่ยิงออกเน็ต
+        assert len(transport.requests) == 3
+
+        # ห้ามเปิด Circuit Breaker Cooldown
+        assert breaker_failures.count == 0
+        assert gatekeeper._breaker.is_open is False
+        assert gatekeeper._breaker.remaining_seconds == 0.0
+
+        # สล็อตต้องคืนครบ ไม่มีรั่ว
+        assert gatekeeper.guard.in_flight == 0
+        assert gatekeeper.guard.slots_available() == 2
+
+    @pytest.mark.asyncio
+    async def test_exception_releases_semaphore_slot(self):
+        """(ง) Exception กลางคันใน HTTP call -> semaphore.release() คืนสล็อตครบ 100%"""
+        gatekeeper = D1Gatekeeper(
+            base_url="https://example.invalid",
+            endpoint="/v1/decide",
+            timeout=4.0,
+            max_concurrency=2,
+            queue_timeout=1.5,
+            max_rpm=28,
+        )
+        transport = _ExplodingTransport()
+        gatekeeper._client = httpx.AsyncClient(transport=transport)
+
+        result = await gatekeeper.check("boom")
+
+        # Exception ถูกจับกลืน -> defer (ส่งต่อให้ Big LLM) ไม่พัง
+        assert result.verdict == D1Verdict.DEFER
+        assert result.should_skip_big_llm is False
+
+        # สล็อตต้องถูกคืนครบ 100% (ไม่มี Semaphore leak)
+        assert gatekeeper.guard.in_flight == 0
+        assert gatekeeper.guard.acquired_total == 1
+        assert gatekeeper.guard.released_total == 1
+        assert gatekeeper.guard.slots_available() == 2
+
+        # ทดสอบซ้ำหลายครั้งเพื่อยืนยันว่าไม่มีการสะสมของสล็อตที่รั่ว
+        for i in range(5):
+            await gatekeeper.check(f"boom {i}")
+
+        assert gatekeeper.guard.acquired_total == gatekeeper.guard.released_total
+        assert gatekeeper.guard.in_flight == 0
+        assert gatekeeper.guard.slots_available() == 2
+
+    @pytest.mark.asyncio
+    async def test_semaphore_survives_event_loop_change(self):
+        """Semaphore ต้องถูกสร้างใหม่เมื่อ event loop เปลี่ยน (ไม่เกิด RuntimeError)"""
+        gatekeeper = D1Gatekeeper(
+            base_url="https://example.invalid",
+            endpoint="/v1/decide",
+            timeout=4.0,
+            max_concurrency=2,
+            queue_timeout=1.5,
+            max_rpm=28,
+        )
+        transport = _RecordingTransport()
+        gatekeeper._client = httpx.AsyncClient(transport=transport)
+
+        first = await gatekeeper.check("loop one")
+        assert first.verdict == D1Verdict.SAFE
+
+        # จำลองการเปลี่ยน loop: ล้าง loop ที่ผูกไว้
+        gatekeeper.guard._semaphore_loop = None
+        gatekeeper.guard._semaphore = None
+
+        second = await gatekeeper.check("loop two")
+        assert second.verdict == D1Verdict.SAFE
+        assert gatekeeper.guard.slots_available() == 2
+
+    @pytest.mark.asyncio
+    async def test_rpm_window_prunes_old_timestamps(self):
+        """Timestamp เก่ากว่า 60 วินาทีต้องถูกตัดออกจากหน้าต่างเวลา"""
+        gatekeeper = D1Gatekeeper(
+            base_url="https://example.invalid",
+            endpoint="/v1/decide",
+            timeout=4.0,
+            max_concurrency=2,
+            queue_timeout=1.5,
+            max_rpm=2,
+        )
+        guard = gatekeeper.guard
+
+        now = time.monotonic()
+        guard._timestamps.append(now - 120.0)  # เก่ากว่า 60 วินาที
+        guard._timestamps.append(now - 30.0)  # ยังอยู่ในหน้าต่างเวลา
+        guard._timestamps.append(now - 10.0)
+
+        assert guard.rpm_count() == 2
+        assert guard.rpm_cap_reached() is True
+
+    def test_config_defaults_are_exposed(self):
+        """ค่าตั้ง Phase 8.2 ต้องมีอยู่ใน config.py พร้อมค่าเริ่มต้นที่ถูกต้อง"""
+        assert config.D1_MAX_CONCURRENCY == 2
+        assert config.D1_QUEUE_TIMEOUT == 1.5
+        assert config.D1_MAX_RPM == 28
+
+    @pytest.mark.asyncio
+    async def test_default_gatekeeper_uses_shared_process_guard(self):
+        """instance ที่ไม่ override ต้องใช้ guard กลาง (เพดาน 30 req/min เป็นของ IP เดียว)"""
+        gatekeeper = D1Gatekeeper(
+            base_url="https://example.invalid",
+            endpoint="/v1/decide",
+            timeout=4.0,
+        )
+        assert gatekeeper.guard is get_shared_guard()
+
+        # ค่าจาก config ถูกใช้จริงเมื่อไม่ได้ override
+        assert gatekeeper.guard.max_concurrency == config.D1_MAX_CONCURRENCY
+        assert gatekeeper.guard.queue_timeout == config.D1_QUEUE_TIMEOUT
+        assert gatekeeper.guard.max_rpm == config.D1_MAX_RPM
+
+    @pytest.mark.asyncio
+    async def test_config_values_are_read_at_call_time(self):
+        """ค่าใน config ต้องถูกอ่านตอนเรียกจริง (patch ได้โดยไม่ต้อง recreate instance)"""
+        gatekeeper = D1Gatekeeper(
+            base_url="https://example.invalid",
+            endpoint="/v1/decide",
+            timeout=4.0,
+        )
+        transport = _RecordingTransport()
+        gatekeeper._client = httpx.AsyncClient(transport=transport)
+
+        with patch.object(config, "D1_MAX_RPM", 1):
+            first = await gatekeeper.check("hello")
+            assert first.verdict == D1Verdict.SAFE
+
+            second = await gatekeeper.check("hello again")
+            assert second.verdict == D1Verdict.DEFER
+            assert second.reason == "d1 local rpm cap reached"
+            assert len(transport.requests) == 1

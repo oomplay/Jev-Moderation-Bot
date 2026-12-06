@@ -37,14 +37,18 @@ import asyncio
 import json
 import logging
 import time
+from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import httpx
 
 import config
 
 logger = logging.getLogger(__name__)
+
+#: ความยาวหน้าต่างเวลาของ Sliding-Window RPM guard (วินาที)
+D1_RPM_WINDOW_SECONDS = 60.0
 
 
 class D1Verdict:
@@ -217,6 +221,229 @@ class _CircuitBreaker:
         self._consecutive_failures = 0
         self._opened_until = 0.0
 
+
+# ---------------------------------------------------------------------------
+# Phase 8.2 — Local Concurrency Queue + Sliding-Window RPM Guard
+# ---------------------------------------------------------------------------
+class _D1RequestGuard:
+    """คุมจำนวนคำขอที่ยิงเข้า d1-Omni-2B พร้อมกัน + อัตราการยิงต่อนาที
+
+    Space ของ ``d1-Omni-2B`` จำกัดไว้ 2 เรื่อง (ยืนยันจากเอกสารของ Space เอง):
+
+    1. **max 2 concurrent requests** — ยิงเกินจะโดนปฏิเสธ
+    2. **30 req/min/IP** — เกินจะโดน HTTP 429
+
+    ฝั่งบอทจึงต้องคุมเองด้วยเพดานที่เข้มกว่าเพดานปลายทางเสมอ:
+
+    * ``D1_MAX_CONCURRENCY`` (default 2) — จำนวนคำขอพร้อมกันสูงสุด
+      ที่ยิงเข้า D1 (ผ่าน ``asyncio.Semaphore``)
+    * ``D1_QUEUE_TIMEOUT`` (default 1.5 วิ) — เวลารอเข้าคิวสูงสุด
+      ถ้ารอเกินนี้ → ส่งต่อให้ Big LLM ทันที (ไม่ต้องรอ)
+    * ``D1_MAX_RPM`` (default 28) — เพดานการยิงต่อ 60 วินาทีแบบ
+      Sliding Window (เผื่อระยะปลอดภัยจากเพดาน 30 req/min ของปลายทาง)
+
+    ข้อสำคัญ: ทั้งสองกรณีที่ *เครื่องเรา* เป็นคนเคย (คิวเต็ม / ชนเพดาน RPM)
+    **ไม่เปิด Circuit Breaker** — เพราะปลายทางไม่ได้มีปัญหา
+    Cooldown 60 วินาทีสงวนไว้เฉพาะความล้มเหลวจริงจากปลายทาง
+    (network timeout / 5xx / 429) เท่านั้น
+    """
+
+    def __init__(
+        self,
+        max_concurrency: Optional[int] = None,
+        queue_timeout: Optional[float] = None,
+        max_rpm: Optional[int] = None,
+    ) -> None:
+        self._max_concurrency_override = max_concurrency
+        self._queue_timeout_override = queue_timeout
+        self._max_rpm_override = max_rpm
+
+        self._semaphore: Optional[asyncio.Semaphore] = None
+        self._semaphore_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._semaphore_size = 0
+        self._timestamps: Deque[float] = deque()
+        self._in_flight = 0
+        self._acquired_total = 0
+        self._released_total = 0
+
+    # -- ค่าตั้ง (อ่านค่าจาก config ตอนเรียกใช้จริง เพื่อให้เทสต์ patch ได้) --
+    @property
+    def max_concurrency(self) -> int:
+        if self._max_concurrency_override is not None:
+            return max(1, int(self._max_concurrency_override))
+        return max(1, int(getattr(config, "D1_MAX_CONCURRENCY", 2)))
+
+    @property
+    def queue_timeout(self) -> float:
+        if self._queue_timeout_override is not None:
+            return max(0.0, float(self._queue_timeout_override))
+        return max(0.0, float(getattr(config, "D1_QUEUE_TIMEOUT", 1.5)))
+
+    @property
+    def max_rpm(self) -> int:
+        if self._max_rpm_override is not None:
+            return max(1, int(self._max_rpm_override))
+        return max(1, int(getattr(config, "D1_MAX_RPM", 28)))
+
+    # -- Sliding-Window RPM -------------------------------------------------
+    def _prune(self, now: float) -> None:
+        """ตัด timestamp ที่เก่ากว่าหน้าต่างเวลา 60 วินาทีทิ้ง"""
+        window = D1_RPM_WINDOW_SECONDS
+        while self._timestamps and (now - self._timestamps[0]) >= window:
+            self._timestamps.popleft()
+
+    def rpm_count(self) -> int:
+        """จำนวนคำขอที่ยิงออกไปในหน้าต่างเวลา 60 วินาทีล่าสุด"""
+        self._prune(time.monotonic())
+        return len(self._timestamps)
+
+    def rpm_cap_reached(self) -> bool:
+        """True เมื่อถึงเพดานการยิงต่อนาทีแล้ว (ต้องหยุดยิงทันที ไม่ยิงออกเน็ต)"""
+        cap = self.max_rpm
+        if cap <= 0:
+            return False
+        return self.rpm_count() >= cap
+
+    def record_request(self) -> None:
+        """บันทึกว่าเพิ่งยิง request ออกไปหนึ่งครั้ง"""
+        now = time.monotonic()
+        self._prune(now)
+        self._timestamps.append(now)
+
+    # -- Semaphore ----------------------------------------------------------
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        """คืน ``asyncio.Semaphore`` ที่ผูกกับ running event loop ปัจจุบัน
+
+        ป้องกัน ``RuntimeError: ... bound to a different event loop``
+        เมื่อ running loop เปลี่ยนไป (เช่นระหว่างรัน pytest ที่แต่ละ
+        test ใช้ loop ใหม่) — ถ้า loop เปลี่ยน ให้สร้าง Semaphore ใหม่ทันที
+        """
+        try:
+            loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        size = self.max_concurrency
+        semaphore = self._semaphore
+        if semaphore is not None and self._semaphore_loop is loop and self._semaphore_size == size:
+            # ตรวจ loop ที่ Semaphore ผูกกับจริง ๆ ด้วย (CPython ผูกตอน acquire
+            # ที่ต้องรอ) เพื่อกัน RuntimeError แบบ bound to a different loop
+            bound_loop = getattr(semaphore, "_loop", None)
+            if bound_loop is None or bound_loop is loop:
+                return semaphore
+
+        # loop เปลี่ยน (หรือขนาดเปลี่ยน) → สร้าง Semaphore ใหม่ผูกกับ loop นี้
+        semaphore = asyncio.Semaphore(size)
+        self._semaphore = semaphore
+        self._semaphore_loop = loop
+        self._semaphore_size = size
+        logger.debug("D1 guard: created semaphore(size=%s) for loop=%s", size, loop)
+        return semaphore
+
+    async def acquire_slot(self) -> Optional[asyncio.Semaphore]:
+        """ขอสล็อตคิว — คืน Semaphore ที่ได้สล็อต, None ถ้ารอคิวไม่ทัน
+
+        ใช้ ``asyncio.wait_for(semaphore.acquire(), timeout=queue_timeout)``
+        เพื่อไม่ให้ผู้ใช้รอคิวนานเกินไป
+
+        คืนค่า Semaphore ที่ถูก acquire จริง เพื่อให้ผู้เรียกคืนสล็อตกลับ
+        ไปยังตัวเดิมเสมอ (แม้มีการเปลี่ยน event loop ระหว่างทาง)
+        """
+        semaphore = self._get_semaphore()
+        try:
+            await asyncio.wait_for(semaphore.acquire(), timeout=self.queue_timeout)
+        except (asyncio.TimeoutError, TimeoutError):
+            # คิวเต็มเกินเวลาที่ยอมรอ → ปล่อยให้ Big LLM จัดการต่อ
+            # (ไม่ record_failure — ไม่ใช่ปัญหาของปลายทาง)
+            logger.debug("D1 guard: queue wait timed out after %.2fs", self.queue_timeout)
+            return None
+        self._in_flight += 1
+        self._acquired_total += 1
+        return semaphore
+
+    def release_slot(self, semaphore: Optional[asyncio.Semaphore] = None) -> None:
+        """คืนสล็อต — ต้องเรียกเสมอใน ``finally`` (ไม่ให้ Semaphore รั่ว)
+
+        Args:
+            semaphore: Semaphore ที่ได้จาก ``acquire_slot()`` — ถ้าไม่ระบุ
+                จะใช้ตัวปัจจุบันของ guard
+        """
+        if semaphore is None:
+            semaphore = self._semaphore
+        if semaphore is None:
+            return
+        try:
+            loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        bound_loop = getattr(semaphore, "_loop", None)
+        if bound_loop is not None and loop is not None and bound_loop is not loop:
+            # Semaphore ผูกกับ loop เก่า (loop ถูกปิดไปแล้ว) — การ release
+            # ข้าม loop ไม่ปลอดภัย จึงทิ้ง slot ทิ้งและสร้าง Semaphore ใหม่ภายหลัง
+            logger.debug("D1 guard: event loop changed, dropping stale semaphore")
+            if semaphore is self._semaphore:
+                self._semaphore = None
+                self._semaphore_loop = None
+                self._semaphore_size = 0
+            self._in_flight = max(0, self._in_flight - 1)
+            self._released_total += 1
+            return
+        try:
+            semaphore.release()
+        except RuntimeError:  # pragma: no cover - loop ถูกปิดระหว่างทาง
+            logger.debug("D1 guard: could not release slot (loop closed)")
+        self._in_flight = max(0, self._in_flight - 1)
+        self._released_total += 1
+
+    # -- สถานะ / รีเซ็ต (ใช้ในเทสต์) -----------------------------------------
+    @property
+    def in_flight(self) -> int:
+        """จำนวนคำขอที่ถือสล็อตอยู่ตอนนี้ (ต้องเป็น 0 เมื่อไม่มีงานค้าง)"""
+        return self._in_flight
+
+    @property
+    def acquired_total(self) -> int:
+        return self._acquired_total
+
+    @property
+    def released_total(self) -> int:
+        return self._released_total
+
+    def slots_available(self) -> int:
+        """จำนวนสล็อตที่ว่าง (ใช้ตรวจว่าไม่มี Semaphore รั่ว)"""
+        semaphore = self._semaphore
+        if semaphore is None:
+            return self.max_concurrency
+        value = getattr(semaphore, "_value", None)
+        if not isinstance(value, int):
+            return self.max_concurrency
+        return value
+
+    def reset(self) -> None:
+        """รีเซ็ตสถานะทั้งหมด (สล็อต + RPM window) — ใช้ในเทสต์เพื่อแยก state"""
+        self._semaphore = None
+        self._semaphore_loop = None
+        self._semaphore_size = 0
+        self._timestamps.clear()
+        self._in_flight = 0
+        self._acquired_total = 0
+        self._released_total = 0
+
+
+#: Guard กลางของทั้ง process — ใช้ร่วมกันทุก instance ของ D1Gatekeeper
+#: เพราะเพดาน 30 req/min เป็นของ IP เดียวกันทั้งบอท ไม่ใช่ต่อ instance
+_shared_guard = _D1RequestGuard()
+
+
+def get_shared_guard() -> _D1RequestGuard:
+    """คืนตัวคุมคิว/RPM กลางของทั้ง process"""
+    return _shared_guard
+
+
+def reset_shared_guard() -> None:
+    """รีเซ็ตตัวคุมกลาง (สล็อต + RPM window) — ใช้ในเทสต์เพื่อแยก state"""
+    _shared_guard.reset()
+
 # ---------------------------------------------------------------------------
 # ตัวเชื่อมต่อ d1-Omni-2B
 # ---------------------------------------------------------------------------
@@ -243,6 +470,9 @@ class D1Gatekeeper:
         circuit_threshold: Optional[int] = None,
         circuit_cooldown_seconds: Optional[float] = None,
         max_upload_bytes: Optional[int] = None,
+        max_concurrency: Optional[int] = None,
+        queue_timeout: Optional[float] = None,
+        max_rpm: Optional[int] = None,
     ) -> None:
         self.base_url = (base_url if base_url is not None else config.D1_API_BASE_URL).rstrip("/")
         self.endpoint = endpoint if endpoint is not None else config.D1_API_ENDPOINT
@@ -282,6 +512,27 @@ class D1Gatekeeper:
         )
         self._client: Optional[httpx.AsyncClient] = None
         self._lock = asyncio.Lock()
+        # Phase 8.2 — คิวควบคุมพร้อมกัน + Sliding-Window RPM guard
+        # ถ้าไม่ได้ override ค่าใด ๆ ให้ใช้ guard กลางของทั้ง process
+        # (เพราะเพดาน 30 req/min เป็นของ IP เดียวกันทั้งบอท)
+        if max_concurrency is None and queue_timeout is None and max_rpm is None:
+            self._guard = _shared_guard
+        else:
+            self._guard = _D1RequestGuard(
+                max_concurrency=max_concurrency,
+                queue_timeout=queue_timeout,
+                max_rpm=max_rpm,
+            )
+
+    # -- Phase 8.2: เข้าถึง guard (ใช้ในเทสต์) ------------------------------
+    @property
+    def guard(self) -> _D1RequestGuard:
+        """ตัวคุมคิวพร้อมกัน + RPM guard ของด่านนี้"""
+        return self._guard
+
+    def reset_guard(self) -> None:
+        """รีเซ็ตสถานะ guard (สล็อต + RPM window) — ใช้ในเทสต์"""
+        self._guard.reset()
 
     # -- lifecycle ---------------------------------------------------------
     async def _get_client(self) -> httpx.AsyncClient:
@@ -571,18 +822,68 @@ class D1Gatekeeper:
             )
 
         image_list = list(images or [])
+
+        # กฎเหล็ก (ส่วนภาพ): ตรวจ Base64 ก่อน — ไม่ต้องเสียโควตา RPM/สล็อตคิว
+        for _filename, data, _mime in image_list:
+            if contains_base64(data):
+                logger.warning(
+                    "D1 prefilter aborted — image payload contains Base64"
+                )
+                return D1GateResult(
+                    verdict=D1Verdict.DEFER,
+                    reason="image payload contains base64 (blocked by iron rule)",
+                )
+
+        # --- Phase 8.2: กัน HTTP 429 จาก Space (2 concurrent / 30 req-min/IP) ---
+        # (ก) Sliding-Window RPM guard — ตรวจ "ก่อนเข้าคิว Semaphore"
+        #     ถ้าชนเพดานแล้วหยุดยิงทันที: ไม่ยิง HTTP ออกไปเลย และ
+        #     "ไม่เปิด Circuit Breaker" เพราะนี่คือข้อจำกัดฝั่งบอทเอง
+        #     ไม่ใช่ปัญหาของปลายทาง
+        if self._guard.rpm_cap_reached():
+            logger.info(
+                "D1 Pre-Gatekeeper deferred — local RPM cap reached (%d/%d per 60s)",
+                self._guard.rpm_count(),
+                self._guard.max_rpm,
+            )
+            return D1GateResult(
+                verdict=D1Verdict.DEFER,
+                reason="d1 local rpm cap reached",
+            )
+
+        # (ข) Semaphore — จำกัดจำนวนคำขอพร้อมกันที่ยิงเข้า D1
+        #     ถ้ารอคิวเกิน D1_QUEUE_TIMEOUT → ส่งต่อให้ Big LLM ทันที
+        #     (ไม่เปิด Circuit Breaker เช่นกัน)
+        slot = await self._guard.acquire_slot()
+        if slot is None:
+            logger.info(
+                "D1 Pre-Gatekeeper deferred — concurrency queue full "
+                "(max=%d, wait=%.2fs)",
+                self._guard.max_concurrency,
+                self._guard.queue_timeout,
+            )
+            return D1GateResult(
+                verdict=D1Verdict.DEFER,
+                reason="d1 concurrency queue full",
+            )
+
         try:
+            # (ค) ตรวจซ้ำ + บันทึกโควตาในส่วนวิกาล (ไม่มี await ระหว่างกัน
+            #     จึง atomic ใน event loop เดียว) → ไม่มีทางยิงเกินเพดาน
+            if self._guard.rpm_cap_reached():
+                logger.info(
+                    "D1 Pre-Gatekeeper deferred — local RPM cap reached "
+                    "(%d/%d per 60s)",
+                    self._guard.rpm_count(),
+                    self._guard.max_rpm,
+                )
+                return D1GateResult(
+                    verdict=D1Verdict.DEFER,
+                    reason="d1 local rpm cap reached",
+                )
+            self._guard.record_request()
+
             if image_list:
                 # ส่งไฟล์ภาพดิบแบบ multipart — ไม่มี Base64 บนสาย
-                for _filename, data, _mime in image_list:
-                    if contains_base64(data):
-                        logger.warning(
-                            "D1 prefilter aborted — image payload contains Base64"
-                        )
-                        return D1GateResult(
-                            verdict=D1Verdict.DEFER,
-                            reason="image payload contains base64 (blocked by iron rule)",
-                        )
                 result = await self._post_multipart(payload, image_list)
             else:
                 result = await self._post_json(payload)
@@ -605,6 +906,10 @@ class D1Gatekeeper:
                 verdict=D1Verdict.DEFER,
                 reason=f"d1 unexpected error: {exc}",
             )
+        finally:
+            # คืนสล็อตเสมอ — แม้เกิด exception หรือ cancellation
+            # (ห้าม Semaphore leak เด็ดขาด)
+            self._guard.release_slot(slot)
 
         logger.info(
             "D1 Pre-Gatekeeper verdict=%s reason=%s noul=%.2f confidence=%.2f",
@@ -649,6 +954,8 @@ __all__ = [
     "close_gatekeeper",
     "contains_base64",
     "get_gatekeeper",
+    "get_shared_guard",
+    "reset_shared_guard",
 ]
 
 

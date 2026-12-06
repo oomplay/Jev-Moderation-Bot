@@ -34,6 +34,30 @@ def _clear_module_state() -> None:
     moderator._FLOOD_BURST_LAST_OFFENSE.clear()
     moderator._message_locks.clear()
 
+    # --- Phase 8.2: D1 concurrency semaphore + sliding-window RPM deque ---
+    # ต้องรีเซ็ตทุกเทสต์ ไม่งั้นสล็อต/โควตา RPM ของเทสต์ก่อนหน้าจะค้าง
+    # และทำให้เทสต์ถัดไปชนเพดานโดยไม่ตั้งใจ
+    _reset_d1_guard_state()
+
+
+def _reset_d1_guard_state() -> None:
+    """รีเซ็ตสถานะ Semaphore + RPM deque ของ D1 gatekeeper (Phase 8.2)"""
+    try:
+        import d1_gatekeeper
+    except Exception:  # pragma: no cover - module import guard
+        return
+
+    # ตัว guard กลางของทั้ง process
+    d1_gatekeeper.reset_shared_guard()
+
+    # instance กลางของ get_gatekeeper() (ถ้าถูกสร้างไว้แล้ว)
+    shared = getattr(d1_gatekeeper, "_gatekeeper", None)
+    if shared is not None:
+        try:
+            shared.reset_guard()
+        except Exception:  # pragma: no cover - defensive
+            pass
+
 
 @pytest.fixture(autouse=True)
 def cleanup_all_caches():
