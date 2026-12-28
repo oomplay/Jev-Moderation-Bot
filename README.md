@@ -412,6 +412,22 @@ Stickers attached to messages are processed as follows:
 | `NICKNAME_FALLBACK` | `สมาชิก` | ชื่อเล่นทดแทนเมื่อชื่อเดิมผิดกฎ |
 | `NICKNAME_CHECK_COOLDOWN` | `60` | ระยะเวลารอระหว่างการตรวจชื่อด้วย LLM (วินาที) |
 
+### Retroactive Scan (Phase 10) — ตรวจข้อความย้อนหลังแบบปลอดภัยครบ 2 โหมด
+
+ระบบตรวจข้อความย้อนหลังโดยใช้ท่อตรวจจับเดิมทั้งหมด (Local Safe Pre-filter, Local ONNX/OCR, URL Guard, D1 Gatekeeper, Big LLM, Forwarded Snapshots และ Polls) แต่ใช้ **กฎเหล็กของโหมดย้อนหลัง**: ข้าม Anti-Flood Guard 100% (กันตัวจับเวลา `time.monotonic()` เข้าใจผิดว่าเป็นสแปมรัว) ห้ามสั่ง `member.timeout()` ห้ามตอบเตือนในห้องแชท ห้ามส่ง DM และห้ามบวกแต้มโทษสะสมย้อนหลังเด็ดขาด — ทำได้แค่ **ลบข้อความ + แจ้ง mod-log เท่านั้น** (ข้อความย้อนหลังอายุเกิน `RETROACTIVE_NO_TIMEOUT_MINUTES` ห้าม Timeout เด็ดขาด)
+
+**โหมดที่ 1 — Startup Catch-up อัตโนมัติ**: ตอนบอทสตาร์ท (รันครั้งเดียวกัน reconnect ซ้ำ) บอทจะดู **Watermark รายห้อง** ในตาราง `channel_watermarks` (SQLite, บันทึกแบบ monotonic ทุกครั้งที่มีข้อความใหม่) แล้วตามเก็บข้อความที่หลุดช่วงบอทออฟไลน์: เฉพาะห้องที่บอทมีสิทธิ์ `view_channel` + `read_message_history`, ไม่ใช่ห้อง ignored/`#mod-log`, ข้ามข้อความบอทและข้อความเก่าเกิน `CATCHUP_MAX_AGE_MINUTES`, จำกัดไม่เกิน `CATCHUP_MAX_MESSAGES_PER_CHANNEL` ข้อความต่อห้อง และหน่วงเวลา `RETROACTIVE_PACE_SECONDS` ต่อข้อความที่ต้องเรียก AI/D1 (ข้อความที่ถูก Safe Pre-filter ข้ามไม่ถูกหน่วง) เพื่อไม่ชนเพดาน 28 RPM ของ D1
+
+**โหมดที่ 2 — คำสั่งแอดมิน `/scan-history`** (สิทธิ์ `manage_messages` หรือ `administrator`): ตรวจข้อความล่าสุดของห้อง (10-100 ข้อความ) พร้อม 2 โหมดย่อย — `dry_run` (ค่าเริ่มต้น: **รายงานอย่างเดียว ไม่ลบ ไม่บวกแต้ม**) และ `delete` (ลบข้อความผิดกฎ + แจ้ง mod-log) รายงานสรุปส่งกลับแบบ Ephemeral พร้อมลิงก์ข้อความที่ถูกปักธงสูงสุด 10 รายการ และมี **Per-Channel Lock** กันสแกนห้องเดียวกันซ้อนกัน
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `STARTUP_CATCHUP_ENABLED` | `true` | เปิด/ปิดงานตามเก็บอัตโนมัติตอนบอทสตาร์ท |
+| `CATCHUP_MAX_AGE_MINUTES` | `15` | ตามเก็บย้อนหลังได้ไม่เกินข้อความที่ส่งภายใน N นาที |
+| `CATCHUP_MAX_MESSAGES_PER_CHANNEL` | `25` | จำกัดข้อความสูงสุดต่อห้องในการตามเก็บแต่ละครั้ง |
+| `RETROACTIVE_PACE_SECONDS` | `1.5` | หน่วงเวลาต่อข้อความที่เรียก AI/D1 (กันชน 28 RPM ของ D1) |
+| `RETROACTIVE_NO_TIMEOUT_MINUTES` | `10` | ข้อความย้อนหลังที่เก่ากว่า N นาที ห้ามสั่ง Timeout เด็ดขาด |
+
 ### Admin Slash Commands (Phase 4)
 
 คำสั่งสำหรับแอดมินเพื่อตั้งค่าระบบได้แบบเรียลไทม์โดยไม่ต้องรีสตาร์ทบอท ทุกคำสั่งล็อกสิทธิ์เฉพาะแอดมิน (`administrator=True`) และตอบแบบ ephemeral

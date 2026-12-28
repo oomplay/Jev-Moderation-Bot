@@ -171,6 +171,22 @@ NICKNAME_FALLBACK: str = os.environ.get("NICKNAME_FALLBACK", "สมาชิก
 NICKNAME_CHECK_COOLDOWN: int = int(os.environ.get("NICKNAME_CHECK_COOLDOWN", "60"))
 
 # ---------------------------------------------------------------------------
+# Phase 10: Retroactive Scan — ตรวจข้อความย้อนหลังแบบปลอดภัย (2 โหมด)
+# โหมด 1: Startup Catch-up ตามเก็บช่วงบอทออฟไลน์ | โหมด 2: /scan-history (แอดมิน)
+# ---------------------------------------------------------------------------
+# เปิด/ปิดงานตามเก็บอัตโนมัติตอนบอทสตาร์ท (default: true)
+STARTUP_CATCHUP_ENABLED: bool = os.environ.get("STARTUP_CATCHUP_ENABLED", "true").lower() == "true"
+# ตามเก็บย้อนหลังได้ไม่เกินข้อความที่ส่งภายใน N นาทีที่ผ่านมา (ป้องกันการสแกนทั้งห้องย้อนหลัง)
+CATCHUP_MAX_AGE_MINUTES: int = int(os.environ.get("CATCHUP_MAX_AGE_MINUTES", "15"))
+# จำกัดจำนวนข้อความสูงสุดที่จะดึงต่อห้องในการตามเก็บแต่ละครั้ง
+CATCHUP_MAX_MESSAGES_PER_CHANNEL: int = int(os.environ.get("CATCHUP_MAX_MESSAGES_PER_CHANNEL", "25"))
+# หน่วงเวลาต่อข้อความที่ผ่านด่าน AI/D1 (วินาที) เพื่อไม่ชนเพดาน 28 RPM ของ D1
+# และ Discord Rate Limit (ข้อความที่ถูก Local Safe Pre-filter ข้ามจะไม่ถูกหน่วง)
+RETROACTIVE_PACE_SECONDS: float = float(os.environ.get("RETROACTIVE_PACE_SECONDS", "1.5"))
+# กฎเหล็ก: ข้อความย้อนหลังที่อายุเกิน N นาที ห้ามสั่ง Timeout เด็ดขาด (ลบข้อความ + แจ้ง mod-log เท่านั้น)
+RETROACTIVE_NO_TIMEOUT_MINUTES: int = int(os.environ.get("RETROACTIVE_NO_TIMEOUT_MINUTES", "10"))
+
+# ---------------------------------------------------------------------------
 # Phase 8: System-1 Pre-Gatekeeper (d1-Omni-2B) — ด่านคัดกรองขั้นต้นก่อน AI ตัวใหญ่
 # ---------------------------------------------------------------------------
 # เปิด/ปิดด่านคัดกรอง System-1 (ด่านนี้วางคั่นหน้าก่อนส่งไปหา AI ตัวใหญ่)

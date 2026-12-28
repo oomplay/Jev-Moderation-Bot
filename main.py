@@ -56,6 +56,8 @@ from moderator import (
     load_db_blocked_domains,
     load_db_ignored_channels,
     reload_db_channel_config,
+    _IGNORED_CHANNEL_SET,
+    _DB_IGNORED_CHANNELS,
 )
 from profiler import evaluate_user_profile
 from profile_views import ChannelSelectFallbackView, ProfileReportView, scrape_channel_history
@@ -82,6 +84,10 @@ class JevModerationBot(commands.Bot):
             command_prefix=config.COMMAND_PREFIX,
             intents=intents,
         )
+
+        # Phase 10: Startup Catch-up state — กันรันงานตามเก็บซ้ำเมื่อ Gateway reconnect
+        self._catchup_started: bool = False
+        self._catchup_task: Optional[asyncio.Task] = None
 
     async def setup_hook(self) -> None:
         """One-time startup hook called before the bot connects to the Discord gateway."""
@@ -136,6 +142,168 @@ class JevModerationBot(commands.Bot):
     async def on_ready(self) -> None:
         """Fires on initial ready and reconnects without re-running heavy startup logic."""
         logger.info("Bot is ready as %s (ID: %s)", self.user, self.user.id if self.user else "N/A")
+        # Phase 10: Startup Catch-up — รันงานตามเก็บข้อความช่วงออฟไลน์ "ครั้งเดียว" เท่านั้น
+        self._start_catchup_once()
+
+    # -----------------------------------------------------------------------
+    # Phase 10 โหมดที่ 1: Startup Catch-up — ตามเก็บข้อความช่วงบอทออฟไลน์
+    # -----------------------------------------------------------------------
+    def _start_catchup_once(self) -> bool:
+        """เริ่มงาน Startup Catch-up ครั้งเดียวต่อ process (กัน on_ready เด้งซ้ำตอน reconnect).
+
+        Returns:
+            True หากได้เริ่มงานในครั้งนี้, False หากข้าม (เคยรันแล้ว หรือปิดใช้งาน)
+        """
+        if self._catchup_started:
+            logger.debug("Startup Catch-up already started — ignoring repeated on_ready.")
+            return False
+        self._catchup_started = True
+        if not config.STARTUP_CATCHUP_ENABLED:
+            logger.info("Startup Catch-up disabled via STARTUP_CATCHUP_ENABLED=false — skipping.")
+            return False
+        # รันงานตามเก็บใน background task — ไม่บล็อก on_ready
+        self._catchup_task = asyncio.create_task(self._run_startup_catchup())
+        logger.info("Startup Catch-up task scheduled in background (non-blocking).")
+        return True
+
+    async def _run_startup_catchup(self) -> None:
+        """ตามเก็บข้อความของทุกห้องที่มี watermark บันทึกไว้ (ข้อความช่วงบอทออฟไลน์)."""
+        try:
+            await self.wait_until_ready()
+            watermarks = await db_instance.get_all_channel_watermarks()
+            if not watermarks:
+                logger.info("Startup Catch-up: no channel watermarks recorded — nothing to scan.")
+                return
+            logger.info("Startup Catch-up: found %d channel(s) with watermarks.", len(watermarks))
+            total_checked = 0
+            total_flagged = 0
+            total_deleted = 0
+            for wm in watermarks:
+                guild = self.get_guild(wm["guild_id"])
+                if guild is None:
+                    continue
+                channel = guild.get_channel(wm["channel_id"])
+                try:
+                    settings_wm = await db_instance.get_guild_settings(wm["guild_id"])
+                except Exception as exc:
+                    logger.warning(
+                        "Startup Catch-up: failed to load settings for guild %s: %s",
+                        wm["guild_id"],
+                        exc,
+                    )
+                    continue
+                if not _is_catchup_eligible_channel(channel, settings_wm.mod_log_channel_id):
+                    continue
+                summary = await self._catchup_scan_channel(channel, wm["last_message_id"])
+                total_checked += summary["checked"]
+                total_flagged += summary["flagged"]
+                total_deleted += summary["deleted"]
+            logger.info(
+                "Startup Catch-up complete: checked=%d flagged=%d deleted=%d",
+                total_checked,
+                total_flagged,
+                total_deleted,
+            )
+        except asyncio.CancelledError:
+            logger.info("Startup Catch-up task cancelled.")
+            raise
+        except Exception as exc:
+            logger.exception("Startup Catch-up failed unexpectedly: %s", exc)
+
+    async def _catchup_scan_channel(self, channel: discord.TextChannel, last_message_id: int) -> dict:
+        """ตามเก็บข้อความของห้องเดียวหลัง watermark (เก่าสุดก่อน) — จำกัดจำนวนและอายุข้อความ.
+
+        ตรวจด้วย retroactive=True, dry_run=False (ลบจริง + แจ้ง mod-log เท่านั้น)
+        พร้อมหน่วงเวลา RETROACTIVE_PACE_SECONDS เฉพาะข้อความที่ไม่ได้ถูก
+        Local Safe Pre-filter ข้าม และอัปเดต watermark หลังตรวจจบทุกข้อความ
+        """
+        summary = {
+            "checked": 0,
+            "skipped_old": 0,
+            "skipped_bot": 0,
+            "skipped_prefilter": 0,
+            "flagged": 0,
+            "deleted": 0,
+        }
+        guild_id = channel.guild.id
+        max_age_seconds = config.CATCHUP_MAX_AGE_MINUTES * 60
+        now = datetime.datetime.now(datetime.timezone.utc)
+
+        async def _advance_watermark(message_id: int) -> None:
+            try:
+                await db_instance.upsert_channel_watermark(guild_id, channel.id, message_id)
+            except Exception as exc:
+                logger.warning(
+                    "Startup Catch-up: failed to advance watermark for #%s: %s",
+                    getattr(channel, "name", channel.id),
+                    exc,
+                )
+
+        try:
+            async for msg in channel.history(
+                limit=config.CATCHUP_MAX_MESSAGES_PER_CHANNEL,
+                after=discord.Object(id=last_message_id),
+                oldest_first=True,
+            ):
+                if msg.author.bot:
+                    summary["skipped_bot"] += 1
+                    await _advance_watermark(msg.id)
+                    continue
+                age_seconds = (now - msg.created_at).total_seconds()
+                if age_seconds > max_age_seconds:
+                    summary["skipped_old"] += 1
+                    logger.debug(
+                        "Startup Catch-up: skipping message %s in #%s (age %.0fs > %ds limit)",
+                        msg.id,
+                        getattr(channel, "name", channel.id),
+                        age_seconds,
+                        max_age_seconds,
+                    )
+                    await _advance_watermark(msg.id)
+                    continue
+
+                summary["checked"] += 1
+                scan_result: dict = {}
+                try:
+                    await moderator.handle_message(
+                        msg,
+                        retroactive=True,
+                        dry_run=False,
+                        scan_result=scan_result,
+                    )
+                except Exception as exc:
+                    logger.exception(
+                        "Startup Catch-up: handle_message failed for message %s: %s",
+                        msg.id,
+                        exc,
+                    )
+                    scan_result = {}
+
+                if scan_result.get("prefiltered"):
+                    summary["skipped_prefilter"] += 1
+                else:
+                    # หน่วงเวลาเฉพาะข้อความที่ผ่านด่าน AI/D1 — กันชน 28 RPM ของ D1
+                    await _pace_retroactive_scan(scan_result)
+
+                if scan_result.get("flagged"):
+                    summary["flagged"] += 1
+                    if scan_result.get("deleted"):
+                        summary["deleted"] += 1
+
+                # อัปเดต watermark หลังตรวจจบทุกข้อความ (monotonic)
+                await _advance_watermark(msg.id)
+        except discord.Forbidden:
+            logger.warning(
+                "Startup Catch-up: missing access to #%s — skipped",
+                getattr(channel, "name", channel.id),
+            )
+        except Exception as exc:
+            logger.exception(
+                "Startup Catch-up: failed scanning #%s: %s",
+                getattr(channel, "name", channel.id),
+                exc,
+            )
+        return summary
 
     async def close(self) -> None:
         """Clean shutdown: close httpx client, OCR engine, and background tasks."""
@@ -615,6 +783,83 @@ async def _process_nickname_guard(member: discord.Member, nickname: str, is_join
 
 
 # ---------------------------------------------------------------------------
+# Phase 10: Retroactive Scan — helpers สำหรับ Startup Catch-up และ /scan-history
+# ---------------------------------------------------------------------------
+
+async def _pace_retroactive_scan(scan_result: Optional[dict]) -> None:
+    """หน่วงเวลาต่อข้อความที่ผ่านด่าน AI/D1 (กันชน 28 RPM ของ D1 และ Discord Rate Limit).
+
+    ข้อความที่ถูก Local Safe Pre-filter ข้าม (prefiltered=True) ไม่ต้องเรียก API
+    จึงข้ามการหน่วงเวลาทันที
+    """
+    if scan_result is not None and scan_result.get("prefiltered"):
+        return
+    pace_seconds = config.RETROACTIVE_PACE_SECONDS
+    if pace_seconds and pace_seconds > 0:
+        await asyncio.sleep(pace_seconds)
+
+
+def _is_catchup_eligible_channel(channel, mod_log_channel_id: Optional[int]) -> bool:
+    """ตรวจว่าห้องนี้เข้าเงื่อนไขสำหรับ Startup Catch-up หรือไม่.
+
+    เงื่อนไข: เป็น TextChannel, ไม่ใช่ #mod-log, ไม่อยู่ใน ignored channels
+    (ทั้ง .env และฐานข้อมูล) และบอทมีสิทธิ์ view_channel + read_message_history
+    """
+    if channel is None or not isinstance(channel, discord.TextChannel):
+        return False
+    if mod_log_channel_id and channel.id == mod_log_channel_id:
+        return False
+    if channel.id in _IGNORED_CHANNEL_SET:
+        return False
+    guild_id = getattr(channel.guild, "id", None)
+    if guild_id is not None and channel.id in _DB_IGNORED_CHANNELS.get(guild_id, set()):
+        return False
+    try:
+        perms = channel.permissions_for(channel.guild.me)
+    except Exception:
+        return False
+    return bool(
+        getattr(perms, "view_channel", False)
+        and getattr(perms, "read_message_history", False)
+    )
+
+
+def _build_scan_history_report(
+    channel_name: str,
+    mode: str,
+    checked: int,
+    skipped_prefilter: int,
+    flagged_count: int,
+    deleted_count: int,
+    flagged_items: list,
+) -> str:
+    """สร้างรายงานสรุป /scan-history (ใช้ newline จริง — ห้ามมี \\n ดิบโผล่)."""
+    lines = [
+        f"## 🔍 Scan History Report — #{channel_name}",
+        f"• **โหมด**: `{mode}`",
+        f"• **ตรวจทั้งหมด**: `{checked}` ข้อความ",
+        f"• **ข้ามโดย Safe Pre-filter**: `{skipped_prefilter}` ข้อความ",
+        f"• **พบผิดกฎ**: `{flagged_count}` ข้อความ",
+        f"• **ลบสำเร็จ**: `{deleted_count}` ข้อความ",
+    ]
+    if flagged_items:
+        lines.append("")
+        lines.append("### 🚩 รายการที่ถูกปักธง (สูงสุด 10 รายการ)")
+        for idx, item in enumerate(flagged_items[:10], 1):
+            lines.append(
+                f"{idx}. [ข้อความ]({item['jump_url']}) — `{item['choice']}` ({item['tier']})"
+            )
+    else:
+        lines.append("")
+        lines.append("✅ ไม่พบข้อความที่ผิดกฎเพิ่มเติม")
+    return "\n".join(lines)
+
+
+# Per-Channel Active Scan Lock ของ /scan-history (Phase 10) — ห้ามสแกนห้องเดิมซ้อนกัน
+_ACTIVE_RETRO_SCANS: set[int] = set()
+
+
+# ---------------------------------------------------------------------------
 # on_message_edit dedup / debounce / rate-limit state
 # ---------------------------------------------------------------------------
 # Phase 9: เดิม `_recently_moderated` เป็น set[int] ธรรมดา — เมื่อ on_message
@@ -779,6 +1024,26 @@ async def on_message(message: discord.Message) -> None:
             )
         except Exception as exc:
             logger.warning("Failed to cache message %s: %s", message.id, exc)
+
+    # 2b. Phase 10: บันทึก watermark รายห้องสำหรับ Startup Catch-up
+    # (ข้ามห้อง #mod-log และ ignored channels — ข้อความบอทถูกข้ามไปแล้วด้านบน)
+    if isinstance(message.channel, discord.TextChannel) and message.guild is not None:
+        try:
+            _wm_channel_id = message.channel.id
+            _wm_guild_id = message.guild.id
+            if (
+                _wm_channel_id not in _IGNORED_CHANNEL_SET
+                and _wm_channel_id not in _DB_IGNORED_CHANNELS.get(_wm_guild_id, set())
+            ):
+                _wm_settings = await db_instance.get_guild_settings(_wm_guild_id)
+                if _wm_settings.mod_log_channel_id != _wm_channel_id:
+                    await db_instance.upsert_channel_watermark(
+                        _wm_guild_id, _wm_channel_id, message.id
+                    )
+        except Exception as exc:
+            logger.warning(
+                "Failed to update channel watermark for message %s: %s", message.id, exc
+            )
 
     # 3. Run moderation pipeline with per-message lock (prevents race with on_message_edit)
     lock = await _get_message_lock(message.id)
@@ -1439,6 +1704,120 @@ async def warnings_cmd(interaction: discord.Interaction, member: discord.Member)
         body.append(f"• และอีก `{len(active_offenses) - 5}` ความผิด...")
 
     await interaction.followup.send("\n".join(body), ephemeral=True)
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 โหมดที่ 2: /scan-history — ตรวจข้อความย้อนหลังของห้อง (แอดมินเท่านั้น)
+# ---------------------------------------------------------------------------
+
+@bot.tree.command(name="scan-history", description="(แอดมิน) ตรวจข้อความย้อนหลังของห้อง — dry_run รายงานอย่างเดียว / delete ลบข้อความผิดกฎ")
+@app_commands.describe(
+    limit="จำนวนข้อความล่าสุดที่จะตรวจ (10-100)",
+    mode="dry_run = รายงานอย่างเดียวไม่ลบ (ปลอดภัย) | delete = ลบข้อความผิดกฎ + แจ้ง mod-log",
+    channel="ห้องที่ต้องการตรวจ (ค่าเริ่มต้น: ห้องปัจจุบัน)",
+)
+@app_commands.checks.has_permissions(manage_messages=True)
+async def scan_history_command(
+    interaction: discord.Interaction,
+    limit: app_commands.Range[int, 10, 100] = 30,
+    mode: Literal["dry_run", "delete"] = "dry_run",
+    channel: Optional[discord.TextChannel] = None,
+) -> None:
+    """Phase 10: ตรวจข้อความย้อนหลังด้วยท่อตรวจจับเดิมทั้งหมด (retroactive pipeline).
+
+    - โหมด dry_run (ค่าเริ่มต้น): ตรวจครบทุกด่านแล้วรายงานสรุปเท่านั้น —
+      ไม่ลบข้อความ ไม่แจ้งเตือนในห้อง ไม่ส่ง DM ไม่สั่ง Timeout ไม่บวกแต้ม
+    - โหมด delete: ลบข้อความที่ผิดกฎ + แจ้ง mod-log เท่านั้น (ห้าม Timeout /
+      ห้ามตอบเตือนในห้องแชท / ห้ามบวกแต้มโทษสะสมย้อนหลัง)
+    """
+    # Defer ทันทีบรรทัดแรก — กัน Interaction Timeout ขณะสแกนนาน
+    await interaction.response.defer(ephemeral=True)
+
+    if not interaction.guild:
+        await interaction.followup.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์เท่านั้น", ephemeral=True)
+        return
+
+    target_channel = channel or interaction.channel
+    if not isinstance(target_channel, discord.TextChannel):
+        await interaction.followup.send(
+            "❌ สแกนได้เฉพาะห้องข้อความ (Text Channel) เท่านั้น", ephemeral=True
+        )
+        return
+
+    # Per-Channel Active Scan Lock — ห้ามสแกนห้องเดียวกันซ้อนกันพร้อมกัน
+    if target_channel.id in _ACTIVE_RETRO_SCANS:
+        await interaction.followup.send(
+            f"⏳ ห้อง {target_channel.mention} กำลังถูกสแกนอยู่แล้ว กรุณารอให้สแกนเสร็จก่อน "
+            "(ระบบไม่อนุญาตให้รันสแกนซ้อนกันในห้องเดียวกัน)",
+            ephemeral=True,
+        )
+        return
+    _ACTIVE_RETRO_SCANS.add(target_channel.id)
+
+    try:
+        checked = 0
+        skipped_prefilter = 0
+        flagged_count = 0
+        deleted_count = 0
+        flagged_items: list = []
+
+        try:
+            async for msg in target_channel.history(limit=limit, oldest_first=False):
+                if msg.author.bot:
+                    continue
+                checked += 1
+                scan_result: dict = {}
+                try:
+                    await moderator.handle_message(
+                        msg,
+                        retroactive=True,
+                        dry_run=(mode == "dry_run"),
+                        scan_result=scan_result,
+                    )
+                except Exception as exc:
+                    logger.exception(
+                        "scan-history: handle_message failed for message %s: %s", msg.id, exc
+                    )
+                    scan_result = {}
+
+                if scan_result.get("prefiltered"):
+                    skipped_prefilter += 1
+                else:
+                    # หน่วงเวลาเฉพาะข้อความที่ผ่านด่าน AI/D1 — กันชน 28 RPM ของ D1
+                    await _pace_retroactive_scan(scan_result)
+
+                if scan_result.get("flagged"):
+                    flagged_count += 1
+                    if scan_result.get("deleted"):
+                        deleted_count += 1
+                    flagged_items.append(
+                        {
+                            "jump_url": msg.jump_url,
+                            "choice": scan_result.get("choice", "n/a"),
+                            "tier": scan_result.get("tier", "n/a"),
+                        }
+                    )
+        except discord.Forbidden:
+            await interaction.followup.send(
+                f"❌ บอทไม่มีสิทธิ์อ่านประวัติข้อความในห้อง {target_channel.mention} "
+                "(ต้องการสิทธิ์ View Channel + Read Message History)",
+                ephemeral=True,
+            )
+            return
+
+        report = _build_scan_history_report(
+            target_channel.name,
+            mode,
+            checked,
+            skipped_prefilter,
+            flagged_count,
+            deleted_count,
+            flagged_items,
+        )
+        await interaction.followup.send(report, ephemeral=True)
+    finally:
+        # ปลดล็อกเสมอ ไม่ว่าสแกนจะสำเร็จหรือพัง
+        _ACTIVE_RETRO_SCANS.discard(target_channel.id)
 
 
 @bot.tree.command(name="clear-warnings", description="ล้างความผิดทั้งหมดของสมาชิก")

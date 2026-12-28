@@ -193,6 +193,17 @@ class Database:
                 ON guild_blocked_domains (guild_id);
                 """
             )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_watermarks (
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    last_message_id INTEGER NOT NULL,
+                    updated_at TEXT,
+                    PRIMARY KEY (guild_id, channel_id)
+                );
+                """
+            )
             await db.commit()
 
     async def get_guild_settings(self, guild_id: int) -> GuildSettings:
@@ -267,6 +278,70 @@ class Database:
                 (guild_id, tier1, tier2),
             )
             await db.commit()
+
+    async def get_channel_watermark(self, guild_id: int, channel_id: int) -> Optional[int]:
+        """ดึง watermark (last_message_id) ล่าสุดของห้อง หรือ None หากยังไม่เคยบันทึก."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT last_message_id FROM channel_watermarks
+                WHERE guild_id = ? AND channel_id = ?;
+                """,
+                (guild_id, channel_id),
+            )
+            row = await cursor.fetchone()
+            return row["last_message_id"] if row else None
+
+    async def upsert_channel_watermark(self, guild_id: int, channel_id: int, message_id: int) -> bool:
+        """บันทึก watermark รายห้องแบบ monotonic (Parameterized Query 100%, รองรับ WAL mode เดิม).
+
+        อัปเดตเฉพาะเมื่อ message_id ใหม่กว่า watermark เดิมเท่านั้น (message_id > last_message_id)
+        เพื่อไม่ให้ย้อนกลับไปตรวจข้อความเดิมซ้ำอีกครั้ง.
+
+        Returns:
+            True หากมีการอัปเดตจริง, False หากข้าม (message_id เก่ากว่าหรือเท่ากับ watermark เดิม)
+        """
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                """
+                INSERT INTO channel_watermarks (guild_id, channel_id, last_message_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    last_message_id = excluded.last_message_id,
+                    updated_at = excluded.updated_at
+                WHERE excluded.last_message_id > channel_watermarks.last_message_id;
+                """,
+                (
+                    guild_id,
+                    channel_id,
+                    message_id,
+                    datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                ),
+            )
+            await db.commit()
+            return (cursor.rowcount or 0) > 0
+
+    async def get_all_channel_watermarks(self) -> List[Dict[str, int]]:
+        """ดึง watermark ของทุกห้อง (ใช้สำหรับ Startup Catch-up ตอนบอทสตาร์ท)."""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                """
+                SELECT guild_id, channel_id, last_message_id
+                FROM channel_watermarks
+                ORDER BY guild_id, channel_id;
+                """
+            )
+            rows = await cursor.fetchall()
+            return [
+                {
+                    "guild_id": row["guild_id"],
+                    "channel_id": row["channel_id"],
+                    "last_message_id": row["last_message_id"],
+                }
+                for row in rows
+            ]
 
     async def check_and_apply_decay(self, guild_id: int, user_id: int, decay_days: int) -> None:
         """หากความผิดครั้งล่าสุดของผู้ใช้เก่ากว่า decay_days วัน ให้เปลี่ยนสถานะความผิด ACTIVE ทั้งหมดเป็น EXPIRED."""

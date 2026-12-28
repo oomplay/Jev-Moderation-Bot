@@ -1049,6 +1049,81 @@ class ModLogActionView(ui.LayoutView):
         )
 
 
+# ---------------------------------------------------------------------------
+# Phase 10: Retroactive Scan helpers — โหมดตรวจข้อความย้อนหลังแบบปลอดภัย
+# กฎเหล็ก: ห้ามสั่ง Timeout ห้ามเตือนในห้องแชท ห้ามส่ง DM และห้ามบวกแต้มโทษสะสมย้อนหลัง
+# ---------------------------------------------------------------------------
+
+def _retroactive_content_preview(
+    message: discord.Message,
+    *,
+    has_text: bool,
+    has_ocr_text: bool,
+    ocr_texts: Optional[List[str]],
+    ns_category: str,
+    nsfw_auto: bool,
+    max_unsafe_score: float,
+) -> str:
+    """สร้างข้อความตัวอย่างเนื้อหาของข้อความที่ถูกปักธง (โหมดตรวจย้อนหลัง)."""
+    if nsfw_auto and not has_text and not has_ocr_text:
+        if ns_category == "NSFL":
+            return f"ภาพสยดสยอง/อุจาดตา (NSFL) score: {max_unsafe_score:.2f} — ต้องถูกลบทุกห้องรวมถึง 18+"
+        return f"รูปภาพไม่เหมาะสม/ล่อแหลม NSFW score: {max_unsafe_score:.2f}"
+    if has_text:
+        return (message.content or "").replace("```", "")[:500]
+    if has_ocr_text and ocr_texts:
+        combined = " ".join(t for t in ocr_texts if t.strip())
+        return f"[รูปภาพ/GIF] ข้อความในภาพ: {combined[:500]}"
+    return "[ไม่มีข้อความ]"
+
+
+def _build_retroactive_mod_log_body(
+    *,
+    message: discord.Message,
+    is_tier1: bool,
+    choice: str,
+    confidence: float,
+    threat_prob: float,
+    noul: float,
+    max_nsfw_score: float,
+    max_nsfl_score: float,
+    ns_category: str,
+    content_preview: str,
+    deleted: bool,
+    extra_line: str = "",
+) -> str:
+    """สร้างเนื้อความ mod-log ของโหมดตรวจย้อนหลัง (ใช้ newline จริง — ห้ามมี \\n ดิบโผล่)."""
+    tier_label = "Tier 1 (High Threat)" if is_tier1 else "Tier 2 (Medium Threat)"
+    action_line = "ลบข้อความสำเร็จ ✅" if deleted else "ลบไม่สำเร็จ (สิทธิ์ไม่เพียงพอ?) ❌"
+    image_suffix = f" | **หมวดภาพ**: `{ns_category}`" if ns_category in ("NSFW", "NSFL") else ""
+    lines = [
+        "## 🕰️ Retroactive Moderation — ลบข้อความย้อนหลัง",
+        f"• **User**: {message.author.mention} (`{message.author.id}`)",
+        f"• **Channel**: {message.channel.mention}",
+    ]
+    if extra_line:
+        lines.append(extra_line)
+    lines.extend(
+        [
+            f"• **Tier**: {tier_label} | **Classification**: `{choice}` "
+            f"(Threat: `{threat_prob:.1%}`, Conf: `{confidence:.1%}`)",
+            f"• **Noul (Ban Urgency)**: `{noul:.1%}`",
+            f"• **NSFW**: `{max_nsfw_score:.4f}` | **NSFL**: `{max_nsfl_score:.4f}`{image_suffix}",
+            f"• **การจัดการ**: {action_line}",
+            "",
+            "**ข้อความ**:",
+            f"```{content_preview}```",
+            "",
+            (
+                f"*โหมดตรวจย้อนหลัง (Phase 10): ลบข้อความและแจ้ง mod-log เท่านั้น — ไม่สั่ง Timeout "
+                f"(ข้อความย้อนหลังอายุเกิน {_config.RETROACTIVE_NO_TIMEOUT_MINUTES} นาทีห้าม Timeout "
+                f"เด็ดขาด) ไม่ส่ง DM เตือน และไม่บวกแต้มโทษสะสมย้อนหลัง*"
+            ),
+        ]
+    )
+    return "\n".join(lines)
+
+
 class MessageModerator:
     """Core message moderation pipeline integrating TypeSafe AI and progressive escalation."""
 
@@ -1697,7 +1772,164 @@ class MessageModerator:
                 "User %s in burst cooldown — deleted spam message silently (no add_offense)", user_id
             )
 
-    async def handle_message(self, message: discord.Message) -> bool:
+    async def _delete_message_retroactively(self, message: discord.Message, audit_reason: str) -> bool:
+        """ลบข้อความย้อนหลัง (Phase 10) — คืนค่า True หากข้อความถูกลบหรือถูกลบไปก่อนแล้ว."""
+        try:
+            await message.delete()
+            await _mark_message_punished(message.id)
+            logger.info(
+                "Retroactive scan: deleted message %s (%s)", message.id, audit_reason
+            )
+            return True
+        except discord.NotFound:
+            # ข้อความถูกลบไปก่อนหน้านี้แล้ว — นับว่าเป้าหมายสำเร็จ
+            logger.info("Retroactive scan: message %s already deleted - skipping", message.id)
+            return True
+        except discord.Forbidden:
+            logger.warning(
+                "Retroactive scan: failed to delete message %s: discord.Forbidden (403) - "
+                "bot needs 'Manage Messages' permission",
+                message.id,
+            )
+            return False
+        except discord.HTTPException as exc:
+            logger.warning(
+                "Retroactive scan: failed to delete message %s: %s", message.id, exc
+            )
+            return False
+
+    async def _post_retroactive_mod_log(
+        self,
+        message: discord.Message,
+        guild: discord.Guild,
+        settings: GuildSettings,
+        body: str,
+        is_tier1: bool,
+    ) -> None:
+        """ส่งบันทึกแจ้งโหมดตรวจย้อนหลังไปยังห้อง #mod-log เท่านั้น (ไม่มีปุ่ม action เพราะไม่มี offense record)."""
+        if not settings.mod_log_channel_id:
+            return
+        mod_channel = guild.get_channel(settings.mod_log_channel_id)
+        if not mod_channel or not isinstance(mod_channel, discord.TextChannel):
+            return
+        bot_member = guild.me
+        perms = mod_channel.permissions_for(bot_member)
+        if not (perms.view_channel and perms.send_messages):
+            logger.warning(
+                "Retroactive scan: bot lacks permission to post in mod-log channel %s",
+                settings.mod_log_channel_id,
+            )
+            return
+        alert_container = create_container(
+            body=body,
+            accent_color=0xED4245 if is_tier1 else 0xE67E22,
+            footer_text="TypeSafe Jev System One • Retroactive Scan (Phase 10)",
+        )
+        try:
+            await mod_channel.send(view=create_container_view(alert_container))
+        except Exception as exc:
+            logger.warning(
+                "Could not send retroactive alert to mod-log channel %s: %s",
+                mod_channel.id,
+                exc,
+            )
+
+    async def _handle_retroactive_flagged(
+        self,
+        message: discord.Message,
+        guild: discord.Guild,
+        settings: GuildSettings,
+        scan_result: Optional[dict],
+        dry_run: bool,
+        is_tier1: bool,
+        choice: str,
+        confidence: float,
+        threat_prob: float,
+        noul: float,
+        max_nsfw_score: float,
+        max_nsfl_score: float,
+        ns_category: str,
+        nsfw_auto: bool,
+        has_text: bool,
+        has_ocr_text: bool,
+        ocr_texts: Optional[List[str]],
+    ) -> bool:
+        """Phase 10: จัดการข้อความที่ถูกปักธงในโหมดตรวจย้อนหลัง (กฎเหล็ก).
+
+        - dry_run=True: ตรวจครบทุกด่านแล้วคืนผลสรุปเท่านั้น — ห้ามลบข้อความ
+          ห้ามส่งแจ้งเตือนในห้อง ห้ามส่ง DM ห้ามสั่ง Timeout และห้ามบวกแต้ม
+          ในฐานข้อมูลเด็ดขาด
+        - dry_run=False: ลบข้อความ + ส่งบันทึกแจ้งห้อง #mod-log เท่านั้น —
+          ห้ามสั่ง member.timeout() ห้ามตอบกลับเตือนในห้องแชท (กันห้องรก)
+          และห้ามบวกแต้มโทษสะสมย้อนหลัง (ข้อความย้อนหลังห้าม Timeout เด็ดขาด
+          ตามนโยบาย RETROACTIVE_NO_TIMEOUT_MINUTES)
+        """
+        tier_label = "Tier 1 (High Threat)" if is_tier1 else "Tier 2 (Medium Threat)"
+        source_label = (
+            ns_category if (nsfw_auto and ns_category in ("NSFW", "NSFL")) else "AI"
+        )
+        reason = f"{source_label} {choice} (Threat: {threat_prob:.2f}, Conf: {confidence:.2f})"
+        content_preview = _retroactive_content_preview(
+            message=message,
+            has_text=has_text,
+            has_ocr_text=has_ocr_text,
+            ocr_texts=ocr_texts,
+            ns_category=ns_category,
+            nsfw_auto=nsfw_auto,
+            max_unsafe_score=max(max_nsfw_score, max_nsfl_score),
+        )
+
+        if scan_result is not None:
+            scan_result.update(
+                {
+                    "flagged": True,
+                    "prefiltered": False,
+                    "tier": tier_label,
+                    "choice": choice,
+                    "reason": reason,
+                    "nsfw_score": max_nsfw_score,
+                    "nsfl_score": max_nsfl_score,
+                    "message_id": message.id,
+                    "deleted": False,
+                }
+            )
+
+        if dry_run:
+            logger.info(
+                "Retroactive DRY-RUN: message %s flagged as %s (%s) — no action taken",
+                message.id,
+                tier_label,
+                reason,
+            )
+            return False
+
+        deleted = await self._delete_message_retroactively(message, reason)
+        if scan_result is not None:
+            scan_result["deleted"] = deleted
+
+        body = _build_retroactive_mod_log_body(
+            message=message,
+            is_tier1=is_tier1,
+            choice=choice,
+            confidence=confidence,
+            threat_prob=threat_prob,
+            noul=noul,
+            max_nsfw_score=max_nsfw_score,
+            max_nsfl_score=max_nsfl_score,
+            ns_category=ns_category,
+            content_preview=content_preview,
+            deleted=deleted,
+        )
+        await self._post_retroactive_mod_log(message, guild, settings, body, is_tier1)
+        return True
+
+    async def handle_message(
+        self,
+        message: discord.Message,
+        retroactive: bool = False,
+        dry_run: bool = False,
+        scan_result: Optional[dict] = None,
+    ) -> bool:
         """Process a message through the moderation pipeline.
 
         Returns True if a moderation action was taken (message deleted),
@@ -1705,6 +1937,17 @@ class MessageModerator:
 
         Uses mid-air dedup lock per message.id to prevent on_message and
         on_message_edit from punishing the same message twice.
+
+        Phase 10 (Retroactive Scan):
+            retroactive: True = โหมดตรวจย้อนหลัง (Startup Catch-up / /scan-history) —
+                ข้าม Anti-Flood Guard 100% และห้ามสั่ง Timeout / เตือนในห้อง / ส่ง DM /
+                บวกแต้มโทษสะสมเด็ดขาด (ลบข้อความ + แจ้ง mod-log เท่านั้น)
+            dry_run: True = ตรวจครบทุกด่านแต่ "รายงานอย่างเดียว" ไม่แตะต้องข้อความ
+                หรือฐานข้อมูลใดๆ (ใช้คู่กับ retroactive=True)
+            scan_result: dict เปล่า (optional) — จะถูกเติมผลสรุปการตรวจ
+                (flagged / tier / choice / reason / nsfw_score / nsfl_score /
+                prefiltered / deleted / message_id) เพื่อให้ผู้เรียกนำไปสรุปรายงาน
+                และคุมความเร็วการสแกน (pace) ได้โดยไม่กระทบค่าที่คืนกลับ
         """
         # ------------------------------------------------------------------
         # Mid-air dedup: acquire per-message lock; skip if already punished
@@ -1794,7 +2037,14 @@ class MessageModerator:
         # guard, the same message would increment the flood counter twice and could
         # be falsely flagged as spam.
         channel_perms = message.channel.permissions_for(message.author) if hasattr(message.channel, "permissions_for") else None
-        if message.id not in _FLOOD_ALREADY_CHECKED:
+        if retroactive:
+            # Phase 10: กฎเหล็กโหมดตรวจย้อนหลัง — ข้าม Anti-Flood Guard 100%
+            # เพราะการดึงข้อความย้อนหลังมาตรวจติดๆ กันจะทำให้ตัวจับเวลา
+            # time.monotonic() เข้าใจผิดว่าเป็นสแปมรัว
+            logger.debug(
+                "Retroactive scan: skipping Anti-Flood Guard for message %s", message.id
+            )
+        elif message.id not in _FLOOD_ALREADY_CHECKED:
             flood_reason = await _check_anti_flood(message, channel_perms)
             if flood_reason:
                 logger.warning(
@@ -1833,6 +2083,63 @@ class MessageModerator:
                 guild.id,
                 blocked_url,
             )
+            if retroactive:
+                # Phase 10: โหมดย้อนหลัง — ลบจริง + แจ้ง mod-log เท่านั้น
+                # (ห้าม DM / ห้ามบวกแต้ม / ห้าม Timeout เด็ดขาด)
+                if dry_run:
+                    if scan_result is not None:
+                        scan_result.update(
+                            {
+                                "flagged": True,
+                                "prefiltered": False,
+                                "tier": "Tier 1 (High Threat)",
+                                "choice": "URL_BLOCK",
+                                "reason": f"Local URL Guard: {blocked_url}",
+                                "nsfw_score": 0.0,
+                                "nsfl_score": 0.0,
+                                "message_id": message.id,
+                                "deleted": False,
+                            }
+                        )
+                    return False
+                deleted = await self._delete_message_retroactively(
+                    message, f"Retroactive URL Guard: {blocked_url}"
+                )
+                if scan_result is not None:
+                    scan_result.update(
+                        {
+                            "flagged": True,
+                            "prefiltered": False,
+                            "tier": "Tier 1 (High Threat)",
+                            "choice": "URL_BLOCK",
+                            "reason": f"Local URL Guard: {blocked_url}",
+                            "nsfw_score": 0.0,
+                            "nsfl_score": 0.0,
+                            "message_id": message.id,
+                            "deleted": deleted,
+                        }
+                    )
+                await self._post_retroactive_mod_log(
+                    message,
+                    guild,
+                    settings,
+                    _build_retroactive_mod_log_body(
+                        message=message,
+                        is_tier1=True,
+                        choice="URL_BLOCK",
+                        confidence=1.0,
+                        threat_prob=1.0,
+                        noul=1.0,
+                        max_nsfw_score=0.0,
+                        max_nsfl_score=0.0,
+                        ns_category="n/a",
+                        content_preview=(message.content or "").replace("```", "")[:500],
+                        deleted=deleted,
+                        extra_line=f"• **สาเหตุ**: Local URL Guard — `{blocked_url}`",
+                    ),
+                    is_tier1=True,
+                )
+                return True
             await self._execute_url_block_action(message, guild, settings, blocked_url)
             await _mark_message_punished(message.id)
             return True
@@ -1896,6 +2203,21 @@ class MessageModerator:
             logger.debug(
                 "Skip API call — locally safe content: %r", message.content[:80]
             )
+            if scan_result is not None:
+                scan_result.update(
+                    {
+                        "flagged": False,
+                        "prefiltered": True,
+                        "skipped": "safe_prefilter",
+                        "tier": "Prefilter (Safe)",
+                        "choice": "POLITE",
+                        "reason": "Locally safe content — no API call",
+                        "nsfw_score": 0.0,
+                        "nsfl_score": 0.0,
+                        "message_id": message.id,
+                        "deleted": False,
+                    }
+                )
             return False
 
         # ------------------------------------------------------------------
@@ -2124,10 +2446,40 @@ class MessageModerator:
                     sanitize_exception_message(exc),
                 )
                 await self._handle_evaluation_failure(guild, settings, exc)
+                if scan_result is not None:
+                    scan_result.update(
+                        {
+                            "flagged": False,
+                            "prefiltered": False,
+                            "skipped": "evaluation_failed",
+                            "tier": "Unknown",
+                            "choice": "n/a",
+                            "reason": f"Evaluation failed: {sanitize_exception_message(exc)}",
+                            "nsfw_score": max_nsfw_score,
+                            "nsfl_score": max_nsfl_score,
+                            "message_id": message.id,
+                            "deleted": False,
+                        }
+                    )
                 return False
             except Exception as exc:
                 logger.exception("TypeSafe AI evaluation encountered an error for message %s: %s", message.id, exc)
                 await self._handle_evaluation_failure(guild, settings, exc)
+                if scan_result is not None:
+                    scan_result.update(
+                        {
+                            "flagged": False,
+                            "prefiltered": False,
+                            "skipped": "evaluation_failed",
+                            "tier": "Unknown",
+                            "choice": "n/a",
+                            "reason": f"Evaluation failed: {sanitize_exception_message(exc)}",
+                            "nsfw_score": max_nsfw_score,
+                            "nsfl_score": max_nsfl_score,
+                            "message_id": message.id,
+                            "deleted": False,
+                        }
+                    )
                 return False
 
             if not response:
@@ -2189,10 +2541,45 @@ class MessageModerator:
 
         # Tier 3 — Low Confidence / Legitimate: Allow through
         if not is_tier1 and not is_tier2:
+            if scan_result is not None:
+                scan_result.update(
+                    {
+                        "flagged": False,
+                        "prefiltered": False,
+                        "tier": "Tier 3 (Allowed)",
+                        "choice": choice,
+                        "reason": "Legitimate content (low threat)",
+                        "nsfw_score": max_nsfw_score,
+                        "nsfl_score": max_nsfl_score,
+                        "message_id": message.id,
+                        "deleted": False,
+                    }
+                )
             return False
 
         # 5. Execute Action: Delete message immediately with Audit Log reason
         tier_label = "Tier 1 (High Threat)" if is_tier1 else "Tier 2 (Medium Threat)"
+        if retroactive:
+            # Phase 10: ท่อจัดการโทษแบบย้อนหลัง (กฎเหล็กอยู่ใน _handle_retroactive_flagged)
+            return await self._handle_retroactive_flagged(
+                message=message,
+                guild=guild,
+                settings=settings,
+                scan_result=scan_result,
+                dry_run=dry_run,
+                is_tier1=is_tier1,
+                choice=choice,
+                confidence=confidence,
+                threat_prob=threat_prob,
+                noul=noul,
+                max_nsfw_score=max_nsfw_score,
+                max_nsfl_score=max_nsfl_score,
+                ns_category=ns_category,
+                nsfw_auto=_nsfw_auto_action,
+                has_text=has_text,
+                has_ocr_text=has_ocr_text,
+                ocr_texts=ocr_texts,
+            )
         if _nsfw_auto_action and ns_category in ("NSFL", "NSFW"):
             audit_reason = (
                 f"TypeSafe AI {tier_label}: {ns_category} {choice} "
