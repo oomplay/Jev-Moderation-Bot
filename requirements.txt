@@ -1,3 +1,6 @@
+# discord.py 2.5+ is required for Forwarded Messages (message_snapshots) and Poll support.
+# Pinned >=2.6.0, which strictly satisfies the >=2.5.0 requirement so that
+# main-rolling_update.py reinstalls/refreshes the library on the host when this file changes.
 discord.py>=2.6.0
 aiosqlite>=0.20.0
 python-dotenv>=1.0.0

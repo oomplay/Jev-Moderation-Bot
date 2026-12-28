@@ -281,6 +281,32 @@ def _mark_nickname_just_changed(user_id: int) -> None:
     _NICKNAME_JUST_CHANGED[user_id] = time.monotonic()
 
 
+# Rate-limit ของ mod-log แจ้งเตือน "รีเซ็ตไม่สำเร็จ": ไม่เกิน 1 ครั้ง / 5 นาที / ผู้ใช้
+# เพื่อไม่ให้ #mod-log ถูกสแปมเมื่อสมาชิกคนเดียวสลับชื่อผิดกฎรัวๆ โดยที่บอทเปลี่ยนไม่ได้
+_NICKNAME_FAIL_ALERT_INTERVAL = 300.0  # วินาที (5 นาที)
+_NICKNAME_FAIL_ALERT_MAX_USERS = 5000
+_NICKNAME_FAIL_ALERT_COOLDOWN: "dict[int, float]" = {}
+
+
+def _is_nickname_fail_alert_on_cooldown(user_id: int) -> bool:
+    """True ถ้าเพิ่งแจ้งเตือน "รีเซ็ตไม่สำเร็จ" ของผู้ใช้นี้ในหน้าต่าง 5 นาทีแล้ว."""
+    now = time.monotonic()
+    last_alert = _NICKNAME_FAIL_ALERT_COOLDOWN.get(user_id, 0.0)
+    return (now - last_alert) < _NICKNAME_FAIL_ALERT_INTERVAL
+
+
+def _mark_nickname_fail_alert(user_id: int) -> None:
+    """บันทึกเวลาที่แจ้งเตือน "รีเซ็ตไม่สำเร็จ" ล่าสุดของผู้ใช้ (พร้อม prune กันหน่วยความจำบวม)."""
+    now = time.monotonic()
+    _NICKNAME_FAIL_ALERT_COOLDOWN[user_id] = now
+    if len(_NICKNAME_FAIL_ALERT_COOLDOWN) > _NICKNAME_FAIL_ALERT_MAX_USERS:
+        for uid, ts in list(_NICKNAME_FAIL_ALERT_COOLDOWN.items()):
+            if (now - ts) >= _NICKNAME_FAIL_ALERT_INTERVAL:
+                _NICKNAME_FAIL_ALERT_COOLDOWN.pop(uid, None)
+        while len(_NICKNAME_FAIL_ALERT_COOLDOWN) > _NICKNAME_FAIL_ALERT_MAX_USERS:
+            _NICKNAME_FAIL_ALERT_COOLDOWN.pop(next(iter(_NICKNAME_FAIL_ALERT_COOLDOWN)))
+
+
 async def _check_nickname_with_llm(nickname: str, guild_id: int) -> bool:
     """ด่านสอง: ส่งชื่อเล่นให้ TypeSafe AI ประเมินความสุภาพ (ค่า API > 0).
 
@@ -290,9 +316,9 @@ async def _check_nickname_with_llm(nickname: str, guild_id: int) -> bool:
 
     try:
         state_summary = (
-            f"=== NICKNAME GUARD EVALUATION ===\\n"
-            f"Guild ID: {guild_id}\\n"
-            f"Nickname to evaluate: {nickname}\\n\\n"
+            f"=== NICKNAME GUARD EVALUATION ===\n"
+            f"Guild ID: {guild_id}\n"
+            f"Nickname to evaluate: {nickname}\n\n"
             f"ประเมินว่าชื่อเล่นนี้มีคำหยาบ คำด่า หรือลิงก์เว็บพนันหรือไม่"
         )
 
@@ -327,74 +353,120 @@ async def _check_nickname_with_llm(nickname: str, guild_id: int) -> bool:
         return False
 
 
-async def _reset_nickname(member: discord.Member, reason: str) -> bool:
-    """สั่งเปลี่ยนชื่อเล่นเป็น NICKNAME_FALLBACK อย่างปลอดภัย (ดักจับทุก Exception)."""
+# ข้อความอธิบายสาเหตุที่พบบ่อยที่สุดของการรีเซ็ตชื่อเล่นไม่สำเร็จ (403 Forbidden):
+# บอทไม่มีสิทธิ์ / ยศบอทต่ำกว่าสมาชิกใน Role Hierarchy / ผู้ใช้เป็นเจ้าของเซิร์ฟเวอร์
+NICKNAME_RESET_FAILED_PERMISSION_REASON = (
+    "บอทไม่มีสิทธิ์เปลี่ยนชื่อผู้ใช้นี้ (กรุณาเปิดสิทธิ์ Manage Nicknames "
+    "และลากยศบอทให้อยู่สูงกว่ายศของสมาชิก หรือผู้ใช้อาจเป็นเจ้าของเซิร์ฟเวอร์)"
+)
+
+
+async def _reset_nickname(member: discord.Member, reason: str) -> "tuple[bool, str]":
+    """สั่งเปลี่ยนชื่อเล่นเป็น NICKNAME_FALLBACK อย่างปลอดภัย (ดักจับทุก Exception).
+
+    แยกผลลัพธ์ออกเป็น 2 กรณีชัดเจน — ห้ามโกหกว่าเปลี่ยนสำเร็จเมื่อ Discord API ล้มเหลว:
+
+    Returns:
+        (reset_ok, failure_reason):
+          - reset_ok=True  → เปลี่ยนชื่อสำเร็จจริง (บันทึก anti-loop state ให้แล้ว)
+          - reset_ok=False → เปลี่ยนไม่สำเร็จ, failure_reason คือสาเหตุที่อ่านง่าย
+                             (จะ **ไม่** บันทึก anti-loop state เด็ดขาด)
+    """
     try:
         await member.edit(nick=NICKNAME_FALLBACK, reason=reason)
-        _mark_nickname_just_changed(member.id)
-        return True
     except discord.Forbidden:
         logger.warning(
-            "Nickname Guard: missing Manage Nicknames permission for user %s in guild %s",
+            "Nickname Guard: FAILED to reset nickname for user %s in guild %s — discord.Forbidden "
+            "(403: missing Manage Nicknames permission / bot role below member in role hierarchy / "
+            "member is the guild owner). Will NOT report nickname as reset.",
             member.id,
             member.guild.id if member.guild else 0,
         )
+        return False, NICKNAME_RESET_FAILED_PERMISSION_REASON
     except discord.HTTPException as exc:
         logger.warning(
-            "Nickname Guard: HTTP error changing nickname for user %s: %s",
+            "Nickname Guard: FAILED to reset nickname for user %s — discord.HTTPException: %s. "
+            "Will NOT report nickname as reset.",
             member.id,
             exc,
         )
+        return False, f"Discord API ผิดพลาดชั่วคราว: {exc}"
     except Exception as exc:
         logger.exception(
-            "Nickname Guard: unexpected error changing nickname for user %s: %s",
+            "Nickname Guard: FAILED to reset nickname for user %s — unexpected error: %s. "
+            "Will NOT report nickname as reset.",
             member.id,
             exc,
         )
-    return False
+        return False, f"ข้อผิดพลาดไม่คาดคิด: {exc}"
+
+    # สำเร็จเท่านั้น — บันทึก anti-loop state เพื่อไม่ให้ตรวจชื่อที่เพิ่งเปลี่ยนซ้ำ
+    _mark_nickname_just_changed(member.id)
+    return True, ""
+
+
+def _build_nickname_reset_dm_text(member: discord.Member, nickname: str) -> str:
+    """สร้างข้อความ DM แจ้งสมาชิกว่าชื่อเล่นถูกรีเซ็ต (ใช้ newline จริงเสมอ)."""
+    return (
+        f"⚠️ **ชื่อเล่นของคุณถูกรีเซ็ตในเซิร์ฟเวอร์ {member.guild.name}**\n\n"
+        f"ชื่อเล่นเดิม: `{nickname}`\n"
+        f"ชื่อเล่นใหม่: `{NICKNAME_FALLBACK}`\n\n"
+        f"เหตุผล: ชื่อเล่นมีเนื้อหาที่ไม่เหมาะสมหรือมีลิงก์ต้องห้าม\n"
+        f"หากคุณคิดว่าเกิดจากความผิดพลาด โปรดติดต่อผู้ดูแลระบบเซิร์ฟเวอร์"
+    )
 
 
 async def _send_nickname_dm(member: discord.Member, nickname: str) -> None:
-    """ส่ง DM แจ้งสมาชิกว่าชื่อเล่นถูกรีเซ็ต."""
+    """ส่ง DM แจ้งสมาชิกว่าชื่อเล่นถูกรีเซ็ต (เรียกเฉพาะเมื่อรีเซ็ตสำเร็จจริงเท่านั้น)."""
     try:
-        await member.send(
-            f"⚠️ **ชื่อเล่นของคุณถูกรีเซ็ตในเซิร์ฟเวอร์ {member.guild.name}**\\n\\n"
-            f"ชื่อเล่นเดิม: `{nickname}`\\n"
-            f"ชื่อเล่นใหม่: `{NICKNAME_FALLBACK}`\\n\\n"
-            f"เหตุผล: ชื่อเล่นมีเนื้อหาที่ไม่เหมาะสมหรือมีลิงก์ต้องห้าม\\n"
-            f"หากคุณคิดว่าเกิดจากความผิดพลาด โปรดติดต่อผู้ดูแลระบบเซิร์ฟเวอร์",
-        )
+        await member.send(_build_nickname_reset_dm_text(member, nickname))
     except Exception as exc:
         logger.warning("Error sending nickname reset DM: %s", exc)  # DMs may be closed
 
 
-async def _post_nickname_mod_log(guild: discord.Guild, member: discord.Member, nickname: str) -> None:
-    """แจ้งรายงานสั้นๆ ในห้อง mod-log (ไม่บวกแต้มใบเหลืองข้อความแชท)."""
-    settings = await db_instance.get_guild_settings(guild.id)
+async def _get_mod_log_sendable_channel(guild: discord.Guild) -> Optional[discord.TextChannel]:
+    """หาห้อง mod-log ที่บอทอ่านและส่งข้อความได้ ถ้าไม่มีคืนค่า None."""
+    try:
+        settings = await db_instance.get_guild_settings(guild.id)
+    except Exception as exc:
+        logger.warning("Could not load guild settings for mod-log (guild %s): %s", guild.id, exc)
+        return None
     mod_channel_id = settings.mod_log_channel_id
     if not mod_channel_id:
-        return
+        return None
     mod_channel = guild.get_channel(mod_channel_id)
     if not mod_channel or not isinstance(mod_channel, discord.TextChannel):
-        return
+        return None
     bot_member = guild.me
     perms = mod_channel.permissions_for(bot_member)
     if not (perms.view_channel and perms.send_messages):
-        return
+        return None
+    return mod_channel
 
-    alert_body = (
-        f"## 🏷️ Nickname Guard — ชื่อเล่นถูกรีเซ็ต\\n"
-        f"• **User**: {member.mention} (`{member.id}`)\\n"
-        f"• **Channel**: {guild.name}\\n"
-        f"• **ชื่อเล่นเดิม**: `{nickname}`\\n"
-        f"• **ชื่อเล่นใหม่**: `{NICKNAME_FALLBACK}`\\n"
-        f"• **สาเหตุ**: ชื่อเล่นมีเนื้อหาไม่เหมาะสมหรือมีลิงก์ต้องห้าม\\n\\n"
+
+def _build_nickname_reset_mod_log_body(member: discord.Member, nickname: str) -> str:
+    """สร้างเนื้อหา mod-log "ชื่อเล่นถูกรีเซ็ต" (ใช้ newline จริงเสมอ)."""
+    return (
+        f"## 🏷️ Nickname Guard — ชื่อเล่นถูกรีเซ็ต\n"
+        f"• **User**: {member.mention} (`{member.id}`)\n"
+        f"• **Channel**: {member.guild.name}\n"
+        f"• **ชื่อเล่นเดิม**: `{nickname}`\n"
+        f"• **ชื่อเล่นใหม่**: `{NICKNAME_FALLBACK}`\n"
+        f"• **สาเหตุ**: ชื่อเล่นมีเนื้อหาไม่เหมาะสมหรือมีลิงก์ต้องห้าม\n\n"
         f"*ไม่มีการบวกแต้มใบเหลืองข้อความแชทสำหรับการเปลี่ยนชื่อเล่นนี้*"
     )
+
+
+async def _post_nickname_mod_log(guild: discord.Guild, member: discord.Member, nickname: str) -> None:
+    """แจ้งรายงานสั้นๆ ในห้อง mod-log (ไม่บวกแต้มใบเหลืองข้อความแชท)."""
+    mod_channel = await _get_mod_log_sendable_channel(guild)
+    if mod_channel is None:
+        return
+
     from container import create_container, create_container_view
 
     container = create_container(
-        body=alert_body,
+        body=_build_nickname_reset_mod_log_body(member, nickname),
         accent_color=0xFEE75C,
         footer_text=f"Nickname Guard • Guild: {guild.name}",
     )
@@ -402,6 +474,72 @@ async def _post_nickname_mod_log(guild: discord.Guild, member: discord.Member, n
         await mod_channel.send(view=create_container_view(container))
     except Exception as exc:
         logger.warning("Could not send nickname guard alert to mod-log: %s", exc)
+
+
+def _build_nickname_failure_mod_log_body(
+    member: discord.Member, nickname: str, failure_reason: str
+) -> str:
+    """สร้างเนื้อหา mod-log "พบชื่อผิดกฎแต่รีเซ็ตไม่สำเร็จ" (ใช้ newline จริงเสมอ)."""
+    return (
+        f"## ⚠️ Nickname Guard — พบชื่อเล่นผิดกฎแต่รีเซ็ตไม่สำเร็จ\n"
+        f"• **User**: {member.mention} (`{member.id}`)\n"
+        f"• **Channel**: {member.guild.name}\n"
+        f"• **ชื่อเล่นที่ผิดกฎ**: `{nickname}`\n"
+        f"• **สาเหตุที่รีเซ็ตไม่สำเร็จ**: {failure_reason}\n\n"
+        f"**วิธีแก้ไข**: เปิดสิทธิ์ **Manage Nicknames** ให้บอท และลากยศของบอทให้อยู่สูงกว่า"
+        f"ยศของสมาชิกคนนี้ (หากผู้ใช้เป็นเจ้าของเซิร์ฟเวอร์ บอทจะไม่มีสิทธิ์เปลี่ยนชื่อได้เลย)\n"
+        f"*บอทจะไม่บันทึกว่าเปลี่ยนชื่อสำเร็จ และจะตรวจซ้ำอีกครั้งเมื่อผู้ใช้เปลี่ยนชื่อใหม่*"
+    )
+
+
+async def _post_nickname_mod_log_failure(
+    guild: discord.Guild, member: discord.Member, nickname: str, failure_reason: str
+) -> None:
+    """แจ้งความจริงกับแอดมิน: พบชื่อเล่นผิดกฎแต่บอทเปลี่ยนไม่สำเร็จ (403 / HTTP error).
+
+    มี rate-limit ไม่เกิน 1 ครั้งต่อ 5 นาทีต่อผู้ใช้ เพื่อไม่ให้ #mod-log ถูกสแปม
+    เมื่อสมาชิกสลับชื่อผิดกฎรัวๆ โดยที่บอทยังเปลี่ยนไม่ได้
+    """
+    mod_channel = await _get_mod_log_sendable_channel(guild)
+    if mod_channel is None:
+        return
+    if _is_nickname_fail_alert_on_cooldown(member.id):
+        logger.debug(
+            "Nickname Guard: failure alert for user %s suppressed (rate-limited to 1 per %.0fs)",
+            member.id,
+            _NICKNAME_FAIL_ALERT_INTERVAL,
+        )
+        return
+    _mark_nickname_fail_alert(member.id)
+
+    from container import create_container, create_container_view
+
+    container = create_container(
+        body=_build_nickname_failure_mod_log_body(member, nickname, failure_reason),
+        accent_color=0xED4245,
+        footer_text=f"Nickname Guard • Reset FAILED • Guild: {guild.name}",
+    )
+    try:
+        await mod_channel.send(view=create_container_view(container))
+    except Exception as exc:
+        logger.warning("Could not send nickname guard failure alert to mod-log: %s", exc)
+
+
+async def _enforce_nickname_reset(
+    guild: discord.Guild, member: discord.Member, nickname: str, reason: str
+) -> None:
+    """รีเซ็ตชื่อเล่นแล้วรายงานผล **ตามความจริง** เสมอ:
+
+    - สำเร็จ (reset_ok=True)  → ส่ง DM แจ้งสมาชิก + mod-log ปกติ "ชื่อเล่นถูกรีเซ็ต"
+    - ล้มเหลว (reset_ok=False) → ห้ามบันทึก anti-loop / ห้ามส่ง DM อ้างว่าเปลี่ยนแล้ว
+      → ส่ง mod-log แจ้งความจริง "พบชื่อเล่นผิดกฎแต่รีเซ็ตไม่สำเร็จ" (rate-limit 5 นาที/user)
+    """
+    reset_ok, failure_reason = await _reset_nickname(member, reason)
+    if reset_ok:
+        await _send_nickname_dm(member, nickname)
+        await _post_nickname_mod_log(guild, member, nickname)
+    else:
+        await _post_nickname_mod_log_failure(guild, member, nickname, failure_reason)
 
 
 async def _process_nickname_guard(member: discord.Member, nickname: str, is_join: bool = False) -> None:
@@ -444,9 +582,10 @@ async def _process_nickname_guard(member: discord.Member, nickname: str, is_join
             nickname,
             member.id,
         )
-        if await _reset_nickname(member, "Nickname Guard: blocked domain or invite link in nickname"):
-            await _send_nickname_dm(member, nickname)
-            await _post_nickname_mod_log(guild, member, nickname)
+        await _enforce_nickname_reset(
+            guild, member, nickname,
+            "Nickname Guard: blocked domain or invite link in nickname",
+        )
         return
 
     # Step 2: Check LRU cache
@@ -467,9 +606,7 @@ async def _process_nickname_guard(member: discord.Member, nickname: str, is_join
             nickname,
             member.id,
         )
-        if await _reset_nickname(member, "Nickname Guard: impolite nickname"):
-            await _send_nickname_dm(member, nickname)
-            await _post_nickname_mod_log(guild, member, nickname)
+        await _enforce_nickname_reset(guild, member, nickname, "Nickname Guard: impolite nickname")
     else:
         # Add to LRU cache (passed)
         _add_nickname_to_lru_cache(nickname_lower)
@@ -651,8 +788,9 @@ async def on_message(message: discord.Message) -> None:
         #  ไม่เช่นนั้นข้อความที่ถูก Edit จะไม่ถูกตรวจซ้ำเลย)
         _fingerprint = _message_scan_fingerprint(message)
         if _recently_moderated.get(message.id) == _fingerprint:
-            if not was_moderated:
-                await bot.process_commands(message)
+            # สถานะนี้ถูกสแกนไปแล้ว — ข้ามการ moderation ซ้ำ แต่ยังต้องปล่อยให้คำสั่งทำงาน
+            # (เดิมอ้าง was_moderated ก่อนกำหนดค่า → NameError ทุกครั้งที่เข้า branch นี้)
+            await bot.process_commands(message)
             return
         try:
             was_moderated = await moderator.handle_message(message)
@@ -766,15 +904,51 @@ async def on_message_edit(before: discord.Message, after: discord.Message) -> No
 
 @bot.event
 async def on_member_join(member: discord.Member) -> None:
-    """ตรวจสอบชื่อเล่นเมื่อสมาชิกใหม่เข้าร่วมเซิร์ฟเวอร์."""
+    """ตรวจชื่อที่แสดงเมื่อสมาชิกใหม่เข้าร่วมเซิร์ฟเวอร์.
+
+    ใช้ member.display_name ซึ่งครอบคลุมทั้ง Server Nickname และ Global Display Name
+    (ลำดับ fallback: nick → global_name → username)
+    """
     await _process_nickname_guard(member, member.display_name or member.name, is_join=True)
 
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member) -> None:
-    """ตรวจสอบชื่อเล่นเมื่อสมาชิกเปลี่ยนชื่อเล่น (เฉพาะเมื่อชื่อเปลี่ยนจริง)."""
+    """ตรวจชื่อที่แสดงในเซิร์ฟเวอร์เมื่อมีการเปลี่ยน (เฉพาะเมื่อชื่อเปลี่ยนจริง).
+
+    ใช้ ``after.display_name`` ในการตรวจ — ครอบคลุมทั้ง Server Nickname และ
+    Global Display Name: เมื่อ ``after.nick is None`` แต่ผู้ใช้ตั้ง global_name ผิดกฎ
+    บอทจะสั่ง ``after.edit(nick=NICKNAME_FALLBACK)`` ทับเพื่อบังคับชื่อในเซิร์ฟเวอร์นี้
+    """
     if before.display_name == after.display_name:
         return
+    # ถ้าชื่อที่แสดงเป็นชื่อปลอดภัย (safe_nick) แล้ว ไม่ต้องส่งเข้าตรวจซ้ำ
+    if after.display_name == NICKNAME_FALLBACK:
+        return
     await _process_nickname_guard(after, after.display_name or after.name, is_join=False)
+
+
+@bot.event
+async def on_user_update(before: discord.User, after: discord.User) -> None:
+    """ตรวจ Nickname Guard เมื่อผู้ใช้แก้ Global Display Name (global_name) ในโปรไฟล์.
+
+    ผู้ใช้จำนวนมากตั้งคำผิดกฎไว้ในโปรไฟล์ (global_name) โดยไม่ตั้งชื่อเล่นเฉพาะเซิร์ฟเวอร์
+    (member.nick is None) — ชื่อที่แสดงในเซิร์ฟเวอร์จะดึงจาก global_name แทน
+    จึงต้องตรวจทุกเซิร์ฟเวอร์ที่ใช้งานร่วมกัน (mutual guilds) ทุกครั้งที่ global_name เปลี่ยน
+    """
+    if not NICKNAME_GUARD_ENABLED:
+        return
+    # สนใจเฉพาะเมื่อ "ชื่อที่แสดงได้" เปลี่ยนจริง (global_name / username) — ไม่ใช่ avatar ฯลฯ
+    if before.global_name == after.global_name and before.name == after.name:
+        return
+    mutual_guilds = getattr(after, "mutual_guilds", None) or []
+    for guild in mutual_guilds:
+        member = guild.get_member(after.id)
+        if member is None:
+            continue
+        display_name = member.display_name or member.name
+        if display_name == NICKNAME_FALLBACK:
+            continue
+        await _process_nickname_guard(member, display_name, is_join=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1255,10 +1429,10 @@ async def warnings_cmd(interaction: discord.Interaction, member: discord.Member)
         created_str = off["created_at"]
         clean_msg = off["message_content"].replace("```", "")[:100]
         body.append(
-            f"• **Offense #{off['id']}** [{off['action_taken']}]\\n"
-            f"  • **ช่อง**: <#{off['channel_id']}> | **วันที่**: `{created_str}`\\n"
-            f"  • **การจำแนก**: `{off['classification']}` (Conf: `{off['confidence']:.1%}`)\\n"
-            f"  • **เนื้อหา**: ```{clean_msg}```\\n"
+            f"• **Offense #{off['id']}** [{off['action_taken']}]\n"
+            f"  • **ช่อง**: <#{off['channel_id']}> | **วันที่**: `{created_str}`\n"
+            f"  • **การจำแนก**: `{off['classification']}` (Conf: `{off['confidence']:.1%}`)\n"
+            f"  • **เนื้อหา**: ```{clean_msg}```\n"
         )
 
     if len(active_offenses) > 5:
@@ -1306,8 +1480,8 @@ async def clear_warnings_cmd(interaction: discord.Interaction, member: discord.M
         await db.commit()
 
     await interaction.followup.send(
-        f"✅ ล้างความผิด `{cleared_count}` รายการสำหรับ {member.mention} เรียบร้อยแล้ว\\n"
-        f"• ปลด timeout (ถ้ามี)\\n"
+        f"✅ ล้างความผิด `{cleared_count}` รายการสำหรับ {member.mention} เรียบร้อยแล้ว\n"
+        f"• ปลด timeout (ถ้ามี)\n"
         f"• เปลี่ยนสถานะความผิดทั้งหมดเป็น CLEARED.",
         ephemeral=True,
     )
@@ -1353,7 +1527,7 @@ async def ignore_channel_cmd(
                 channel_mentions.append(f"• <#{ch_id}> (ไม่พบห้อง)")
 
         await interaction.followup.send(
-            f"## 🚫 ห้องที่ยกเว้นการตรวจสอบ\\n\\n" + "\\n".join(channel_mentions),
+            f"## 🚫 ห้องที่ยกเว้นการตรวจสอบ\n\n" + "\n".join(channel_mentions),
             ephemeral=True,
         )
         return
@@ -1431,9 +1605,9 @@ async def block_domain_cmd(
             )
             return
 
-        domain_list = "\\n".join(f"• `{d}`" for d in sorted(all_domains))
+        domain_list = "\n".join(f"• `{d}`" for d in sorted(all_domains))
         await interaction.followup.send(
-            f"## 🚫 โดเมนต้องห้าม\\n\\n{domain_list}",
+            f"## 🚫 โดเมนต้องห้าม\n\n{domain_list}",
             ephemeral=True,
         )
         return
@@ -1696,7 +1870,7 @@ async def update_command(interaction: discord.Interaction) -> None:
             remote_sha = data.get("sha")
     except (URLError, HTTPError, OSError, ImportError, ValueError, KeyError) as exc:
         await interaction.followup.send(
-            f"⚠️ ไม่สามารถเช็กอัปเดตจาก GitHub ได้: {exc}\\n"
+            f"⚠️ ไม่สามารถเช็กอัปเดตจาก GitHub ได้: {exc}\n"
             f"SHA ปัจจุบัน: `{local_sha[:7] if local_sha else 'ไม่มี'}`",
             ephemeral=True,
         )

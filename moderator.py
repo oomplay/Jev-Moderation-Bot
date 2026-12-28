@@ -1640,8 +1640,8 @@ class MessageModerator:
 
         # Build DM content
         dm_body = (
-            f"## 🛡️ ข้อความของคุณถูกลบใน {guild.name}\\n\\n"
-            f"⚠️ **สาเหตุ**: {reason}\\n\\n"
+            f"## 🛡️ ข้อความของคุณถูกลบใน {guild.name}\n\n"
+            f"⚠️ **สาเหตุ**: {reason}\n\n"
             f"หากคุณคิดว่าเกิดจากความผิดพลาด โปรดติดต่อผู้ดูแลระบบเซิร์ฟเวอร์"
         )
         dm_container = create_container(
@@ -1668,12 +1668,12 @@ class MessageModerator:
                 if perms.view_channel and perms.send_messages:
                     action_label = "ข้อความซ้ำ" if is_duplicate else "สแปมข้อความรัว"
                     alert_body = (
-                        f"## 🛡️ TypeSafe Moderation Alert — Anti-Flood Guard\\n"
-                        f"• **User**: {message.author.mention} (`{message.author.id}`)\\n"
-                        f"• **Channel**: {message.channel.mention}\\n"
-                        f"• **Action**: FLOOD_BLOCK_DELETE (Local Anti-Flood — no LLM API)\\n"
-                        f"• **เหตุผล**: {reason}\\n\\n"
-                        f"**Message Content**:\\n```{message.content.replace('```', '')[:500]}```\\n"
+                        f"## 🛡️ TypeSafe Moderation Alert — Anti-Flood Guard\n"
+                        f"• **User**: {message.author.mention} (`{message.author.id}`)\n"
+                        f"• **Channel**: {message.channel.mention}\n"
+                        f"• **Action**: FLOOD_BLOCK_DELETE (Local Anti-Flood — no LLM API)\n"
+                        f"• **เหตุผล**: {reason}\n\n"
+                        f"**Message Content**:\n```{message.content.replace('```', '')[:500]}```\n"
                     )
                     alert_container = create_container(
                         body=alert_body,
